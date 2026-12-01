@@ -1,6 +1,7 @@
 """Offline document extraction, incremental storage and hybrid retrieval."""
 import codecs
 import csv
+import io
 import os
 import posixpath
 import re
@@ -24,6 +25,8 @@ from pypdf import PdfReader
 EXTENSIONS = frozenset({".pdf", ".docx", ".xlsx", ".pptx", ".md", ".txt", ".csv"})
 CHUNK_SIZE = 480
 OVERLAP = 64
+TEXT_LIMIT = 8 * 1024 * 1024   # larger text files are streamed instead of read whole
+CACHE_HEADROOM = 4096          # spare matrix rows so incremental syncs need no reallocation
 HAN = r"\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\U00020000-\U0003134f"
 WORDS = re.compile(rf"[{HAN}]+|[^\W_{HAN}]+")
 
@@ -57,9 +60,8 @@ def _split(text):
         offset = end - OVERLAP
 
 
-def _encoding(path):
-    with path.open("rb") as file:
-        sample = file.read(65536)
+def _bom(sample):
+    """Encoding implied by a byte-order mark; None for plain text."""
     if sample.startswith((codecs.BOM_UTF32_BE, codecs.BOM_UTF32_LE)):
         return "utf-32"
     if sample.startswith((codecs.BOM_UTF16_BE, codecs.BOM_UTF16_LE)):
@@ -68,6 +70,16 @@ def _encoding(path):
         return "utf-8-sig"
     if b"\x00" in sample:
         raise ValueError("文件含无法识别的二进制内容")
+    return None
+
+
+def _decoding(path):
+    """Encoding of a large text file: utf-8, or gb18030 for legacy Chinese text."""
+    with path.open("rb") as file:
+        sample = file.read(65536)
+    encoding = _bom(sample)
+    if encoding:
+        return encoding
     # Chinese legacy encodings can start with a lengthy ASCII header.
     decoder = codecs.getincrementaldecoder("utf-8")()
     try:
@@ -81,43 +93,59 @@ def _encoding(path):
 
 
 def _text_sections(path):
-    with path.open(encoding=_encoding(path), newline="") as stream:
-        if path.suffix.lower() == ".csv":
-            reader = csv.reader(stream)
-            header = None
-            while True:
-                start = reader.line_num + 1
-                row = next(reader, None)
-                if row is None:
-                    break
-                if not any(value.strip() for value in row):
-                    continue
-                location = _range("行", start, reader.line_num)
-                if header:
-                    values = [f"{header[i]}：{value}" if i < len(header) and header[i] else value
-                              for i, value in enumerate(row) if value.strip()]
-                else:
-                    values = row
-                yield location, " | ".join(values)
-                if header is None:
-                    header = row
-            return
-        lines = []
-        start = length = last = 0
-        for number, line in enumerate(stream, 1):
-            line = line.strip()
-            if lines and (not line or length + len(line) > CHUNK_SIZE):
-                yield _range("行", start, last), "\n".join(lines)
-                lines = []
-                length = 0
-            if line:
-                if not lines:
-                    start = number
-                lines.append(line)
-                length += len(line) + 1
-                last = number
-        if lines:
+    table = path.suffix.lower() == ".csv"
+    if path.stat().st_size > TEXT_LIMIT:
+        with path.open(encoding=_decoding(path), newline="") as stream:
+            yield from _stream_sections(stream, table)
+        return
+    # Typical files fit in memory: read and decode once instead of
+    # validating the whole file and then reading it a second time.
+    data = path.read_bytes()
+    encoding = _bom(data[:65536])
+    try:
+        text = data.decode(encoding or "utf-8")
+    except UnicodeDecodeError:
+        text = data.decode("gb18030")
+    yield from _stream_sections(io.StringIO(text, newline=""), table)
+
+
+def _stream_sections(stream, table):
+    if table:
+        reader = csv.reader(stream)
+        header = None
+        while True:
+            start = reader.line_num + 1
+            row = next(reader, None)
+            if row is None:
+                break
+            if not any(value.strip() for value in row):
+                continue
+            location = _range("行", start, reader.line_num)
+            if header:
+                values = [f"{header[i]}：{value}" if i < len(header) and header[i] else value
+                          for i, value in enumerate(row) if value.strip()]
+            else:
+                values = row
+            yield location, " | ".join(values)
+            if header is None:
+                header = row
+        return
+    lines = []
+    start = length = last = 0
+    for number, line in enumerate(stream, 1):
+        line = line.strip()
+        if lines and (not line or length + len(line) > CHUNK_SIZE):
             yield _range("行", start, last), "\n".join(lines)
+            lines = []
+            length = 0
+        if line:
+            if not lines:
+                start = number
+            lines.append(line)
+            length += len(line) + 1
+            last = number
+    if lines:
+        yield _range("行", start, last), "\n".join(lines)
 
 
 def _range(unit, start, end):
@@ -200,7 +228,7 @@ def _word_sections(archive):
 
 
 def _excel_styles(archive):
-    if "xl/styles.xml" not in archive.namelist():
+    if "xl/styles.xml" not in archive.NameToInfo:
         return []
     styles = ET.fromstring(archive.read("xl/styles.xml"))
     builtins = {9: "0%", 10: "0.00%", 22: "ymd hms", 45: "ms", 46: "[h]:mm:ss", 47: "ms"}
@@ -268,7 +296,7 @@ def _xlsx_sections(archive):
     mac_epoch = props is not None and props.get("date1904", "").lower() in {"1", "true"}
     formats = _excel_styles(archive)
     strings = []
-    if "xl/sharedStrings.xml" in archive.namelist():
+    if "xl/sharedStrings.xml" in archive.NameToInfo:   # namelist() rebuilds the whole listing
         root = ET.fromstring(archive.read("xl/sharedStrings.xml"))
         strings = [_paragraph_text(si) for si in root.findall("{*}si")]
     for sheet in book.findall(".//{*}sheets/{*}sheet"):
@@ -369,8 +397,12 @@ def _check_cancel(cancelled):
         raise _Cancelled()
 
 
-def _walk(roots, extensions, failed, errors, cancelled, on_directory):
-    visited = set()
+def _prepare_roots(roots, failed, errors):
+    """Validate roots without touching network paths; return canonical folders.
+
+    os.path.realpath expands 8.3 short names (C:\\Users\\ADMINI~1) to the long
+    form, so every later path comparison uses the canonical spelling.
+    """
     todo = []
     for root in roots:
         folder = Path(root)
@@ -380,12 +412,19 @@ def _walk(roots, extensions, failed, errors, cancelled, on_directory):
             elif any(_skip_entry(parent.lstat()) for parent in (*reversed(folder.parents), folder)):
                 errors.append(f"{folder}：已跳过链接或云端占位目录")
             else:
-                todo.append(folder)
+                todo.append(Path(os.path.realpath(folder)))
         except FileNotFoundError:
             continue
         except OSError as exc:
             failed.add(_key(folder))
             errors.append(f"{folder}：{exc}")
+    return todo
+
+
+def _walk(roots, extensions, failed, errors, cancelled, on_directory):
+    """Yield (path, info) below prepared roots; never follows links or placeholders."""
+    visited = set()
+    todo = list(roots)
     while todo:
         _check_cancel(cancelled)
         folder = todo.pop()
@@ -445,11 +484,14 @@ class Library:
         self.path = Path(db_path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._cache = None
-        self._cache_lock = threading.Lock()
+        self._cache_lock = threading.RLock()
         self._sync_lock = threading.Lock()
+        self._changes = []      # (revision before, revision after, removed ids, added ids)
+        self._revision = 0
         with closing(self._connect()) as db:
             db.execute("PRAGMA journal_mode=WAL")
             db.executescript(SCHEMA)
+            self._revision = db.execute("SELECT revision FROM state").fetchone()[0]
 
     def _connect(self):
         db = sqlite3.connect(self.path, timeout=30)
@@ -461,21 +503,43 @@ class Library:
             files, chunks = db.execute(
                 "SELECT (SELECT count(*) FROM files), (SELECT count(*) FROM chunks)"
             ).fetchone()
-            return {"files": files, "chunks": chunks}
+            try:
+                size = self.path.stat().st_size
+            except OSError:
+                size = 0
+            return {"files": files, "chunks": chunks, "size": size}
 
     @staticmethod
     def _remove(db, keys):
-        if keys:
-            with db:
-                db.executemany("DELETE FROM files WHERE key=?", ((key,) for key in keys))
-                db.execute("UPDATE state SET revision=revision+1")
+        """Delete files by key; return the ids of the chunks they owned."""
+        if not keys:
+            return []
+        with db:
+            removed = []
+            for start in range(0, len(keys), 500):
+                part = keys[start:start + 500]
+                removed += [chunk_id for chunk_id, in db.execute(
+                    "SELECT c.id FROM chunks c JOIN files f ON c.file_id=f.id WHERE f.key IN ("
+                    + ",".join("?" * len(part)) + ")", part)]
+            db.executemany("DELETE FROM files WHERE key=?", ((key,) for key in keys))
+            db.execute("UPDATE state SET revision=revision+1")
+        return removed
+
+    def _record(self, db, removed, added):
+        """Remember a committed change so the vector cache is patched, not reloaded."""
+        revision = db.execute("SELECT revision FROM state").fetchone()[0]
+        if revision != self._revision:
+            self._changes.append((self._revision, revision, removed, added))
+            self._revision = revision
 
     def sync(self, roots, extensions, embed, progress, cancelled, *, on_progress=None):
         roots = list(dict.fromkeys(os.path.abspath(root) for root in roots if root))
         extensions = EXTENSIONS.intersection(ext.lower() for ext in extensions)
-        root_keys = [_key(root) for root in roots]
         report = dict(indexed=0, unchanged=0, failed=0, removed=0, encoded=0, reused=0,
                       total=None, found=0, errors=[], cancelled=False)
+        failed = set()
+        roots = list(dict.fromkeys(_prepare_roots(roots, failed, report["errors"])))
+        root_keys = [_key(root) for root in roots]
 
         def emit(phase, path="", parts_done=0, parts_total=None):
             if on_progress is not None:
@@ -490,14 +554,13 @@ class Library:
                    db.execute("SELECT key,size,modified FROM files")}
             dropped = [key for key in old if os.path.splitext(key)[1].lower() not in extensions
                        or not any(_within(key, root) for root in root_keys)]
-            self._remove(db, dropped)
+            self._record(db, self._remove(db, dropped), [])
             for key in dropped:
                 del old[key]
             report["removed"] = len(dropped)
             db.execute("CREATE TEMP TABLE stage (location TEXT, text TEXT, terms TEXT, vector BLOB)")
             db.execute("CREATE TEMP TABLE prior (text TEXT PRIMARY KEY, chunk_id INTEGER) WITHOUT ROWID")
             seen = set()
-            failed = set()
             changed = []
             try:
                 directory_event = lambda folder: emit("discover", folder)
@@ -532,15 +595,14 @@ class Library:
                 emit("reconcile")
                 missing = [key for key in old.keys() - seen
                            if not any(_within(key, blocked) for blocked in failed)]
-                self._remove(db, missing)
+                self._record(db, self._remove(db, missing), [])
                 report["removed"] += len(missing)
             except _Cancelled:
                 report["cancelled"] = True
         emit("paused" if report["cancelled"] else "complete")
         return {**report, **self.stats()}
 
-    @staticmethod
-    def _index_file(db, path, key, info, embed, cancelled, emit):
+    def _index_file(self, db, path, key, info, embed, cancelled, emit):
         parts = ((location, chunk) for location, text in _sections(path)
                  for chunk in _split(text.strip()))
         with db, closing(parts):
@@ -593,6 +655,8 @@ class Library:
             if (_skip_entry(final) or _key(os.path.realpath(path)) != key
                     or (final.st_mtime_ns, final.st_size) != (info.st_mtime_ns, info.st_size)):
                 raise ValueError("读取期间文件已变化，请重新学习")
+            removed = [chunk_id for chunk_id, in db.execute(
+                "SELECT c.id FROM chunks c JOIN files f ON c.file_id=f.id WHERE f.key=?", (key,))]
             db.execute("DELETE FROM files WHERE key=?", (key,))
             file_id = db.execute("INSERT INTO files(key,path,size,modified) VALUES (?,?,?,?)",
                                  (key, str(path), info.st_size, info.st_mtime_ns)).lastrowid
@@ -602,20 +666,100 @@ class Library:
                        (base, file_id))
             db.execute("INSERT INTO keywords(rowid,terms) SELECT ?+rowid,terms FROM stage", (base,))
             db.execute("UPDATE state SET revision=revision+1")
+        self._record(db, removed, list(range(base + 1, base + count + 1)))
         return encoded, count - encoded
 
     def _vectors(self, db):
+        """Chunk ids and their unit vectors as a shared float32 matrix.
+
+        Hold the lock while reading the result: the matrix is patched in place.
+        """
         revision = db.execute("SELECT revision FROM state").fetchone()[0]
         with self._cache_lock:
-            if self._cache is None or self._cache[0] != revision:
-                count, size = db.execute("SELECT count(*),length(vector) FROM chunks").fetchone()
-                ids = np.empty(count, dtype=np.int64)
-                matrix = np.empty((count, (size or 0) // 4), dtype="<f4")
-                for i, (chunk_id, data) in enumerate(db.execute("SELECT id,vector FROM chunks ORDER BY id")):
-                    ids[i] = chunk_id
-                    matrix[i] = np.frombuffer(data, dtype="<f4")
-                self._cache = revision, ids, matrix
-            return self._cache[1:]
+            cache = self._cache
+            if cache is not None and cache[0] != revision and not self._patch(db, cache, revision):
+                self._cache = cache = None  # Free the old matrix before allocating a new one.
+            if cache is None:
+                self._cache = cache = self._load(db, revision)
+            return cache[1], cache[2][:len(cache[1])]
+
+    def _load(self, db, revision):
+        count = db.execute("SELECT count(*) FROM chunks").fetchone()[0]
+        size = db.execute("SELECT length(vector) FROM chunks LIMIT 1").fetchone()
+        rows = count + max(CACHE_HEADROOM, count // 32)  # spare rows for later appends
+        ids = np.empty(count, dtype=np.int64)
+        matrix = np.empty((rows, (size[0] if size else 0) // 4), dtype="<f4")
+        cursor = db.execute("SELECT id,vector FROM chunks ORDER BY id")
+        start = 0
+        while True:
+            page = cursor.fetchmany(16384)
+            if not page:
+                break
+            ids[start:start + len(page)] = np.fromiter((row[0] for row in page), dtype=np.int64, count=len(page))
+            matrix[start:start + len(page)] = np.frombuffer(
+                b"".join(row[1] for row in page), dtype="<f4").reshape(len(page), -1)
+            start += len(page)
+        self._changes.clear()
+        self._revision = revision
+        return [revision, ids[:start], matrix]
+
+    def _patch(self, db, cache, revision):
+        """Apply committed changes in place; False means the cache must be reloaded."""
+        ids, matrix = cache[1], cache[2]
+        current = cache[0]
+        for before, after, removed, added in self._changes:
+            if before != current:
+                break
+            if removed:
+                dead = np.isin(ids, np.asarray(removed, dtype=np.int64))
+                if dead.any():
+                    self._compact(ids, matrix, dead)
+                    ids = ids[~dead]
+            if added:
+                fresh = self._fetch(db, added)
+                if fresh is None or fresh.shape[1] != matrix.shape[1] or len(ids) + len(added) > len(matrix):
+                    break
+                matrix[len(ids):len(ids) + len(added)] = fresh
+                ids = np.concatenate((ids, np.asarray(added, dtype=np.int64)))
+            current = after
+        if current != revision:
+            self._cache = None
+            return False
+        cache[0], cache[1] = revision, ids
+        return True
+
+    @staticmethod
+    def _fetch(db, added):
+        vectors = {}
+        for start in range(0, len(added), 500):
+            part = added[start:start + 500]
+            vectors.update(db.execute("SELECT id,vector FROM chunks WHERE id IN ("
+                                      + ",".join("?" * len(part)) + ")", part))
+        try:
+            raw = b"".join(vectors[chunk_id] for chunk_id in added)
+        except KeyError:
+            return None
+        return np.frombuffer(raw, dtype="<f4").reshape(len(added), -1)
+
+    @staticmethod
+    def _compact(ids, matrix, dead):
+        """Drop dead rows by moving surviving blocks down in bounded slices.
+
+        Each block after a hole is still at its original position when it is
+        moved; only the destination shifts by the total width of earlier holes.
+        """
+        positions = np.flatnonzero(dead)
+        boundaries = np.flatnonzero(np.diff(positions) > 1)
+        starts = np.r_[0, boundaries + 1]
+        ends = np.r_[boundaries, len(positions) - 1]
+        shifted = 0
+        for index, end in enumerate(ends):
+            hole_end = positions[end] + 1
+            block_end = positions[starts[index + 1]] if index + 1 < len(starts) else len(ids)
+            shifted += hole_end - positions[starts[index]]
+            for low in range(hole_end, block_end, 8192):
+                high = min(low + 8192, block_end)
+                matrix[low - shifted:high - shifted] = matrix[low:high]
 
     def search(self, question, vector, limit=6):
         if limit <= 0 or not question.strip():
@@ -636,22 +780,23 @@ class Library:
                     ranks[chunk_id] += 0.50 * 10 / (10 + rank)
             q = np.asarray(vector, dtype=np.float32)
             if q.size:
-                ids, matrix = self._vectors(db)
-                if len(ids):
-                    norm = np.linalg.norm(q)
-                    if q.shape != (matrix.shape[1],) or not np.isfinite(norm) or norm <= 0:
-                        raise ValueError("查询向量与索引不兼容")
-                    similarity = np.einsum("ij,j->i", matrix, q / norm)
-                    count = min(len(ids), candidates)
-                    best = np.argpartition(-similarity, count - 1)[:count]
-                    best = best[np.lexsort((ids[best], -similarity[best]))]
-                    for rank, idx in enumerate(best):
-                        score = float(similarity[idx])
-                        if score <= 0:
-                            break
-                        chunk_id = int(ids[idx])
-                        ranks[chunk_id] += 0.50 * 10 / (10 + rank)
-                        cosine[chunk_id] = score
+                dense = []
+                with self._cache_lock:
+                    ids, matrix = self._vectors(db)
+                    if len(ids):
+                        norm = np.linalg.norm(q)
+                        if q.shape != (matrix.shape[1],) or not np.isfinite(norm) or norm <= 0:
+                            raise ValueError("查询向量与索引不兼容")
+                        similarity = np.einsum("ij,j->i", matrix, q / norm)
+                        count = min(len(ids), candidates)
+                        best = np.argpartition(-similarity, count - 1)[:count]
+                        best = best[np.lexsort((ids[best], -similarity[best]))]
+                        dense = [(int(ids[idx]), float(similarity[idx])) for idx in best]
+                for rank, (chunk_id, score) in enumerate(dense):
+                    if score <= 0:
+                        break
+                    ranks[chunk_id] += 0.50 * 10 / (10 + rank)
+                    cosine[chunk_id] = score
             hits = []
             for chunk_id in sorted(ranks, key=lambda i: (-ranks[i], i))[:limit]:
                 path, loc, text = db.execute(

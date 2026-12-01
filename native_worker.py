@@ -22,6 +22,15 @@ S = C.c_char_p
 TOKENS = C.POINTER(I)
 ROOT = Path(__file__).resolve().parent
 
+# Memory and throughput knobs, measured on an 8 GB GPU (RTX 5060) with the bundled
+# Q4_K_M chat and Q8_0 embedding models. Change them only with fresh numbers.
+CHAT_CONTEXT = 4096      # prompt + answer tokens. 8192 cost 579 MiB more VRAM for identical output.
+CHAT_PROMPT = 3072        # maximum prompt tokens, leaving CHAT_ANSWER room for the reply
+CHAT_ANSWER = 1024        # maximum answer tokens
+CHAT_BATCH = 512         # prompt-processing micro-batch. 2048/4096 used 1-2 GiB more and were not faster.
+EMBED_CONTEXT = 2048     # tokens per embedding decode. 4096/8192 were slower and used more VRAM.
+EMBED_SEQUENCES = 12      # passages per embedding decode. 24/32/48 were slower and used more VRAM.
+
 
 def fields(kind, names):
     return [(name, kind) for name in names.split()]
@@ -105,13 +114,15 @@ class Engine:
         if not self.model:
             raise RuntimeError("无法读取本地模型权重")
         context = lib.llama_context_default_params()
-        context.n_ctx = 2048 if role == "embed" else 8192
-        context.n_batch = context.n_ubatch = 2048 if role == "embed" else 512
         if role == "embed":
+            context.n_ctx, context.n_batch, context.n_ubatch = EMBED_CONTEXT, EMBED_CONTEXT, EMBED_CONTEXT
             context.embeddings = True
             context.pooling_type = 3  # LLAMA_POOLING_TYPE_LAST
-            context.n_seq_max = 12
+            context.n_seq_max = EMBED_SEQUENCES
             context.kv_unified = True
+        else:
+            context.n_ctx = CHAT_CONTEXT
+            context.n_batch = context.n_ubatch = CHAT_BATCH
         context.n_threads = context.n_threads_batch = min(8, os.cpu_count() or 1)
         self.ctx = lib.llama_init_from_model(self.model, context)
         if not self.ctx:
@@ -119,7 +130,7 @@ class Engine:
         self.vocab = lib.llama_model_get_vocab(self.model)
         self.dimension = lib.llama_model_n_embd_out(self.model)
         self.memory = lib.llama_get_memory(self.ctx)
-        self.embedding_batch = lib.llama_batch_init(2048, 0, 1) if role == "embed" else None
+        self.embedding_batch = lib.llama_batch_init(EMBED_CONTEXT, 0, 1) if role == "embed" else None
 
     def tokens(self, text, *, special):
         raw = text.encode()
@@ -144,9 +155,9 @@ class Engine:
             tokens = self.tokens(text, special=False)
             if not tokens or tokens[-1] != eos:
                 tokens.append(eos)
-            if len(tokens) > 2048:
-                raise ValueError("查询超过 2048 个词元，请缩短问题。")
-            if used + len(tokens) > 2048 or len(sequences) == 12:
+            if len(tokens) > EMBED_CONTEXT:
+                raise ValueError(f"查询超过 {EMBED_CONTEXT} 个词元，请缩短问题。")
+            if used + len(tokens) > EMBED_CONTEXT or len(sequences) == EMBED_SEQUENCES:
                 raw.extend(self._embed_batch(sequences))
                 sequences, used = [], 0
             sequences.append(tokens)
@@ -185,11 +196,11 @@ class Engine:
         prompt = "".join("<|im_start|>" + msg["role"] + "\n" + msg["content"].replace("<|", "<｜")
                          + "<|im_end|>\n" for msg in messages) + "<|im_start|>assistant\n"
         tokens = self.tokens(prompt, special=True)
-        if len(tokens) > 7168:
+        if len(tokens) > CHAT_PROMPT:
             raise ValueError("提问和引用过长，请将问题拆开。")
         lib.llama_memory_clear(self.memory, False)
-        for offset in range(0, len(tokens), 512):
-            self.decode(tokens[offset:offset + 512])
+        for offset in range(0, len(tokens), CHAT_BATCH):
+            self.decode(tokens[offset:offset + CHAT_BATCH])
         chain = lib.llama_sampler_chain_init(lib.llama_sampler_chain_default_params())
         try:
             grammar = lib.llama_sampler_init_grammar(self.vocab, GRAMMAR, b"root")
@@ -199,7 +210,7 @@ class Engine:
             lib.llama_sampler_chain_add(chain, lib.llama_sampler_init_greedy())
             output = bytearray()
             piece = C.create_string_buffer(1024)
-            for _ in range(1024):
+            for _ in range(CHAT_ANSWER):
                 token = lib.llama_sampler_sample(chain, self.ctx, -1)
                 if lib.llama_vocab_is_eog(self.vocab, token):
                     break

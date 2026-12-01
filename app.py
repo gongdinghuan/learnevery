@@ -2,12 +2,21 @@
 
 import argparse
 from contextlib import contextmanager
+import ctypes
 import os
 from pathlib import Path
 import tkinter as tk
 from tkinter import messagebox
 
 from inference import Models
+
+
+def _dpi_aware():
+    """Declare DPI awareness before Tk starts so text is sharp on scaled displays."""
+    try:
+        ctypes.windll.shcore.SetProcessDpiAwareness(1)  # PROCESS_SYSTEM_DPI_AWARE
+    except (AttributeError, OSError):
+        pass  # Windows 8 or policy-blocked: Tk keeps its default scaling
 
 
 @contextmanager
@@ -28,6 +37,7 @@ def single_writer(data_dir):
 
 
 def main():
+    _dpi_aware()
     parser = argparse.ArgumentParser(description="本地文档知识库")
     parser.add_argument("--data-dir", type=Path, default=Path(os.environ.get("LOCALAPPDATA",
                         Path.home())) / "LearnEvery")

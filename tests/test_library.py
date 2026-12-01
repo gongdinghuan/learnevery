@@ -61,7 +61,8 @@ class LibraryTests(unittest.TestCase):
         self.assertEqual(self.sync(roots=[self.docs, sub])["indexed"], 2)
         self.lib = Library(self.db)
         self.assertEqual(self.sync()["unchanged"], 2)
-        self.assertEqual(self.lib.search("春日茶会", [], 1)[0]["path"], str(txt))
+        # Paths are canonical (realpath): 8.3 short names in the root are expanded.
+        self.assertEqual(self.lib.search("春日茶会", [], 1)[0]["path"], str(txt.resolve()))
         self.assertEqual(self.lib.search("港口交通", [1, 0], 1)[0]["text"], "轮渡票价十九元")
         md.write_text("博物馆门票十元整", encoding="utf-8")
         self.assertEqual(self.sync()["indexed"], 1)
@@ -70,7 +71,9 @@ class LibraryTests(unittest.TestCase):
         self.assertEqual(self.lib.search("茶会", [], 4), [])
         md.unlink()
         self.assertEqual(self.sync(extensions=[".md"])["removed"], 1)
-        self.assertEqual(self.lib.stats(), {"files": 0, "chunks": 0})
+        stats = self.lib.stats()
+        self.assertEqual((stats["files"], stats["chunks"]), (0, 0))
+        self.assertGreater(stats["size"], 0)
         self.sync()
         self.assertEqual(self.sync(roots=[])["files"], 0)
 
@@ -102,7 +105,7 @@ class LibraryTests(unittest.TestCase):
         self.assertIsNone(events[0]["total"])
         self.assertEqual(events[-1]["done"], 2)
         self.assertEqual(events[-1]["phase"], "complete")
-        self.assertTrue(any(e["path"] == str(rows) and e["parts_total"] == 4 for e in events))
+        self.assertTrue(any(e["path"] == str(rows.resolve()) and e["parts_total"] == 4 for e in events))
         self.assertIn("25", self.lib.search("25", [], 1)[0]["text"])
 
     def test_detects_network_roots_without_opening_them(self):
@@ -132,6 +135,102 @@ class LibraryTests(unittest.TestCase):
         self.assertEqual(self.lib.search("员工餐补", [], 1), [])
         self.assertGreater(self.sync()["chunks"], 1)
         self.assertEqual(self.lib.search("交通补贴", [], 1), [])
+
+    def test_short_name_root_is_canonicalised_and_indexed(self):
+        """A root spelled with its real 8.3 alias used to be skipped silently (0 files, 0 errors)."""
+        import ctypes
+        import os
+        if os.name != "nt":
+            self.skipTest("Windows 8.3 aliases")
+        (self.docs / "说明.txt").write_text("港珠澳大桥全长五十五公里", encoding="utf-8")
+        buffer = ctypes.create_unicode_buffer(1024)
+        if (not ctypes.windll.kernel32.GetShortPathNameW(str(self.docs), buffer, 1024)
+                or buffer.value == str(self.docs)):
+            self.skipTest("8.3 short names are not enabled on this volume")
+        report = self.sync(roots=[buffer.value], extensions=[".txt"])
+        self.assertEqual((report["indexed"], report["errors"]), (1, []))
+        hit = self.lib.search("大桥", [], 1)[0]
+        self.assertEqual(hit["path"], str((self.docs / "说明.txt").resolve()))
+        self.assertNotIn("~", hit["path"])
+
+    def test_short_text_files_are_read_once_and_large_ones_stream(self):
+        from unittest.mock import patch
+        import library
+        rows = self.docs / "表.csv"
+        rows.write_text("项目,金额\n茶,10\n水,15\n", encoding="utf8")
+        note = self.docs / "note.txt"
+        note.write_text("第一行\n\n第二行\n", encoding="utf8")
+        quick = {p.name: list(library._text_sections(p)) for p in (rows, note)}
+        with patch.object(library, "TEXT_LIMIT", 4):
+            streamed = {p.name: list(library._text_sections(p)) for p in (rows, note)}
+        self.assertEqual(quick, streamed)
+        self.assertEqual(quick["表.csv"][1], ("第 2 行", "项目：茶 | 金额：10"))
+
+    def test_vector_cache_is_patched_after_sync_without_reloading(self):
+        import sqlite3
+        from contextlib import closing
+        import numpy as np
+
+        def distinct(texts):  # every text gets its own vector so misaligned rows are visible
+            return [[float(len(text) % 50 + 1), float(sum(map(ord, text)) % 97 + 1)] for text in texts]
+
+        def ids_match():
+            with closing(sqlite3.connect(self.db)) as raw:
+                rows = raw.execute("SELECT id,vector FROM chunks ORDER BY id").fetchall()
+            cache = self.lib._cache
+            if cache is None or [row[0] for row in rows] != cache[1].tolist():
+                return False
+            expected = np.array([np.frombuffer(row[1], dtype="<f4") for row in rows]).reshape(len(rows), -1)
+            return np.array_equal(expected, cache[2][:len(rows)])
+
+        doc = self.docs / "a.md"
+        tail = "\n\n" + "\n\n".join(f"航线{i}" for i in range(30))
+        doc.write_text("轮渡票价十九元\n\n" * 3 + "码头位置在东侧" + tail, encoding="utf-8")  # repeated sections
+        (self.docs / "b.md").write_text("茶会在春日举行", encoding="utf-8")
+        self.sync(embed=distinct)
+        self.lib.search("轮渡", [1, 0], 5)
+        cache = self.lib._cache
+        self.assertTrue(ids_match())
+        doc.write_text("轮渡票价二十五元\n\n" * 3 + "码头位置在西侧" + tail, encoding="utf-8")
+        self.assertEqual(self.sync(embed=distinct)["indexed"], 1)
+        self.lib.search("轮渡", [1, 0], 5)
+        self.assertIs(self.lib._cache, cache)        # patched in place, not rebuilt
+        self.assertTrue(ids_match())
+        self.assertNotIn("十九", " ".join(h["text"] for h in self.lib.search("轮渡", [], 5)))
+        (self.docs / "b.md").unlink()
+        self.assertEqual(self.sync(embed=distinct)["removed"], 1)
+        self.lib.search("茶会", [0, 1], 5)
+        self.assertTrue(ids_match())
+        self.assertEqual(self.lib.search("茶会", [], 5), [])
+
+    def test_compact_moves_surviving_blocks_exactly(self):
+        import numpy as np
+        rng = np.random.default_rng(7)
+        rows, columns = 40000, 3
+        matrix = rng.random((rows, columns)).astype(np.float32)
+        original = matrix.copy()
+        ids = np.arange(rows)
+        dead = np.zeros(rows, dtype=bool)
+        dead[5:8] = dead[10] = dead[900:905] = dead[12000:12500] = dead[39999] = True  # holes spanning slices
+        Library._compact(ids, matrix, dead)
+        np.testing.assert_array_equal(matrix[: (~dead).sum()], original[~dead])
+
+    def test_vector_cache_reloads_when_spare_rows_run_out(self):
+        from unittest.mock import patch
+        import library
+        for i in range(6):
+            (self.docs / f"{i}.md").write_text(f"记录编号{i}轮渡", encoding="utf-8")
+        self.sync()
+        with patch.object(library, "CACHE_HEADROOM", 1):
+            self.lib.search("轮渡", [1, 0], 5)         # cache built with a single spare row
+            cache = self.lib._cache
+            self.assertEqual(len(cache[1]), 6)
+            (self.docs / "新.md").write_text("新增轮渡记录\n\n第二条新增轮渡记录", encoding="utf-8")
+            self.sync()                                 # two new chunks exceed the spare row
+        self.lib.search("轮渡", [1, 0], 5)
+        self.assertIsNot(self.lib._cache, cache)      # fell back to a full reload
+        self.assertEqual(len(self.lib._cache[1]), 8)
+        self.assertIn("第二条", self.lib.search("第二条", [1, 0], 1)[0]["text"])
 
     def test_office_pdf_and_csv_return_source_locations(self):
         rel = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships'

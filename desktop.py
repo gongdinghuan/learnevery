@@ -14,6 +14,9 @@ from tkinter import filedialog, messagebox, ttk
 
 FORMATS = (".pdf", ".docx", ".xlsx", ".pptx", ".md", ".txt", ".csv")
 INTERVAL_MS = 5 * 60 * 1000
+POLL_ACTIVE_MS = 100   # UI tick while a task runs: progress, clocks, busy dot
+POLL_IDLE_MS = 250     # nothing to animate when idle
+SCALE = 1.0            # pixels per design pixel; set from the screen DPI (1.0 at 100 %)
 FONT = "Microsoft YaHei UI"
 INK = "#192d31"
 MUTED = "#52696b"
@@ -21,6 +24,11 @@ PAPER = "#f6f8f6"
 WHITE = "#ffffff"
 TEAL = "#12665e"
 EDGE = "#c4d1cd"
+PALE = "#8fc3bb"
+
+
+def px(value):
+    return round(value * SCALE)
 
 
 def _same_path(value):
@@ -73,8 +81,8 @@ def _text(parent, *, rows, size=10, background=WHITE):
     frame = ttk.Frame(parent)
     widget = tk.Text(frame, height=rows, width=1, wrap="word", relief="flat",
                      background=background, foreground=INK, font=(FONT, size),
-                     spacing1=2, spacing3=3, padx=10, pady=7, state="disabled",
-                     highlightthickness=1, highlightbackground=EDGE, highlightcolor=TEAL)
+                     spacing1=3, spacing3=4, padx=px(10), pady=px(8), state="disabled",
+                     highlightthickness=1, highlightbackground=EDGE, highlightcolor=TEAL, insertbackground=INK)
     scroll = ttk.Scrollbar(frame, orient="vertical", command=widget.yview)
     widget.configure(yscrollcommand=scroll.set)
     widget.pack(side="left", fill="both", expand=True)
@@ -117,6 +125,10 @@ class Desktop:
         self.progress_lock = threading.Lock()
         self.latest_progress = None
         self.scan_started = None
+        self.answer_started = None
+        self.eta_seconds = None
+        self.aborted = None
+        self.ticks = 0
         self.stopping = threading.Event()
         self.cancel = threading.Event()
         self.revision = 0
@@ -133,6 +145,7 @@ class Desktop:
         self.scan_pending = self.configured
 
         self._layout()
+        self._shortcuts()
         self._clear_evidence("提问后，可以在这里查看回答和引用。")
         if not self.roots:
             self.tabs.select(self.learn)
@@ -145,92 +158,124 @@ class Desktop:
         self.root.after(INTERVAL_MS, self._periodic)
 
     def _layout(self):
+        global SCALE
         root = self.root
+        SCALE = root.winfo_fpixels("1i") / 96.0   # fonts are in points and scale by themselves
         root.title("LearnEvery · 本地知识库")
-        width = min(1080, root.winfo_screenwidth() - 30)
-        height = min(760, root.winfo_screenheight() - 85)
-        root.geometry(f"{width}x{height}")
-        root.minsize(min(width, 740), min(height, 550))
+        width = min(px(1080), root.winfo_screenwidth() - 30)
+        height = min(px(760), root.winfo_screenheight() - 85)
+        left = max(0, (root.winfo_screenwidth() - width) // 2)
+        top = max(0, (root.winfo_screenheight() - height) // 2 - 20)
+        root.geometry(f"{width}x{height}+{left}+{top}")
+        root.minsize(min(width, px(740)), min(height, px(550)))
         root.configure(background=PAPER)
         style = ttk.Style(root)
         style.theme_use("clam")
         style.configure(".", font=(FONT, 10), foreground=INK, background=PAPER)
-        style.configure("TButton", padding=(12, 6))
+        style.configure("TButton", padding=(px(12), px(6)), background="#eef3f0", bordercolor=EDGE,
+                        lightcolor=EDGE, darkcolor=EDGE, focuscolor=WHITE)
+        style.map("TButton", background=[("disabled", "#e4eae6"), ("active", "#dfe9e3")],
+                  foreground=[("disabled", MUTED)], bordercolor=[("active", TEAL)])
         style.configure("Accent.TButton", foreground=WHITE, background=TEAL, bordercolor=TEAL,
-                        focuscolor=WHITE, lightcolor=TEAL, darkcolor=TEAL, padding=(16, 7))
+                        focuscolor=WHITE, lightcolor=TEAL, darkcolor=TEAL, padding=(px(16), px(7)))
         style.map("Accent.TButton", background=[("disabled", "#809793"), ("active", "#0d504b")])
         style.configure("Title.TLabel", font=(FONT, 17, "bold"))
         style.configure("Section.TLabel", font=(FONT, 11, "bold"))
         style.configure("Hint.TLabel", font=(FONT, 9), foreground=MUTED)
         style.configure("TNotebook", borderwidth=0, tabmargins=(0, 0, 0, 0))
-        style.configure("TNotebook.Tab", padding=(18, 7), font=(FONT, 10, "bold"))
+        style.configure("TNotebook.Tab", padding=(px(18), px(7)), font=(FONT, 10, "bold"))
         style.map("TNotebook.Tab", foreground=[("selected", TEAL)], background=[("selected", WHITE)])
+        style.configure("TEntry", padding=px(6), fieldbackground=WHITE, bordercolor=EDGE,
+                        lightcolor=EDGE, darkcolor=EDGE, insertcolor=INK)
+        style.map("TEntry", bordercolor=[("focus", TEAL)], lightcolor=[("focus", TEAL)],
+                  darkcolor=[("focus", TEAL)])
+        style.configure("Horizontal.TProgressbar", troughcolor=EDGE, background=TEAL,
+                        bordercolor=EDGE, lightcolor=TEAL, darkcolor=TEAL, thickness=px(8))
+        style.configure("TLabelframe", bordercolor=EDGE, relief="solid")
 
-        bar = tk.Frame(root, background="#173d3b", padx=20, pady=10)
+        bar = tk.Frame(root, background="#173d3b", padx=px(20), pady=px(10))
         bar.pack(fill="x")
         tk.Label(bar, text="LearnEvery", font=("Segoe UI", 18, "bold"), background="#173d3b",
                  foreground=WHITE).pack(side="left")
         tk.Label(bar, text="本地知识库", font=(FONT, 11), foreground="#d2e6df",
-                 background="#173d3b", padx=12).pack(side="left")
+                 background="#173d3b", padx=px(12)).pack(side="left")
         self.stats = tk.StringVar()
         tk.Label(bar, textvariable=self.stats, font=(FONT, 9), foreground="#d2e6df",
                  background="#173d3b").pack(side="right")
 
-        footer = ttk.Frame(root, padding=(14, 6))
+        footer = ttk.Frame(root, padding=(px(14), px(6)))
         footer.pack(side="bottom", fill="x")
         self.status = tk.StringVar()
+        self.dot = tk.Label(footer, text="●", font=(FONT, 8), foreground=EDGE, background=PAPER)
+        self.dot.pack(side="left", padx=(0, px(6)))
         self.detail_button = ttk.Button(footer, text="查看状态", command=self._show_details)
         self.detail_button.pack(side="right")
         ttk.Label(footer, textvariable=self.status, style="Hint.TLabel", anchor="w").pack(
             side="left", fill="x", expand=True)
 
         self.tabs = ttk.Notebook(root)
-        self.tabs.pack(side="top", fill="both", expand=True, padx=14, pady=(12, 0))
-        self.qa = ttk.Frame(self.tabs, padding=(15, 12))
-        self.learn = ttk.Frame(self.tabs, padding=(15, 12))
+        self.tabs.pack(side="top", fill="both", expand=True, padx=px(14), pady=(px(12), 0))
+        self.qa = ttk.Frame(self.tabs, padding=(px(15), px(12)))
+        self.learn = ttk.Frame(self.tabs, padding=(px(15), px(12)))
         self.tabs.add(self.qa, text="知识库问答")
         self.tabs.add(self.learn, text="学习我的电脑")
         self._questions_layout()
         self._learning_layout()
 
+    def _shortcuts(self):
+        bindings = {"<Control-Return>": self.ask, "<Control-l>": lambda event: self.question.focus_set(),
+                    "<Control-1>": lambda event: self.tabs.select(self.qa),
+                    "<Control-2>": lambda event: self.tabs.select(self.learn),
+                    "<F5>": lambda event: self.rescan(), "<Escape>": lambda event: self._cancel()}
+        for sequence, handler in bindings.items():
+            self.root.bind_all(sequence, handler)
+
     def _questions_layout(self):
         page = self.qa
         page.columnconfigure(0, weight=1)
-        page.rowconfigure(2, weight=1)
-        ttk.Label(page, text="向本地文档提问", style="Title.TLabel").grid(row=0, column=0, sticky="w")
+        page.rowconfigure(3, weight=1)
+        heading = ttk.Frame(page)
+        heading.grid(row=0, column=0, sticky="ew")
+        ttk.Label(heading, text="向本地文档提问", style="Title.TLabel").pack(side="left")
+        self.answer_clock = tk.StringVar()
+        ttk.Label(heading, textvariable=self.answer_clock, style="Hint.TLabel").pack(side="right", pady=(8, 0))
+
         composer = ttk.Frame(page)
-        composer.grid(row=1, column=0, sticky="ew", pady=(8, 15))
+        composer.grid(row=1, column=0, sticky="ew", pady=(px(8), px(6)))
         self.question = ttk.Entry(composer, font=(FONT, 12))
-        self.question.pack(side="left", fill="both", expand=True, padx=(0, 8))
+        self.question.pack(side="left", fill="both", expand=True, padx=(0, px(8)))
         self.question.bind("<Return>", lambda event: self.ask())
         self.ask_button = ttk.Button(composer, text="提问", style="Accent.TButton", command=self.ask)
         self.ask_button.pack(side="right")
+        ttk.Label(page, text="回车提问 · Ctrl+L 聚焦输入框 · Ctrl+1 / Ctrl+2 切换页面 · F5 重新扫描 · Esc 取消当前任务",
+                  style="Hint.TLabel").grid(row=2, column=0, sticky="w", pady=(0, px(8)))
 
         body = ttk.Frame(page)
-        body.grid(row=2, column=0, sticky="nsew")
+        body.grid(row=3, column=0, sticky="nsew")
         body.columnconfigure(0, weight=5, uniform="panes")
         body.columnconfigure(1, weight=4, uniform="panes")
         body.rowconfigure(0, weight=1)
         left = ttk.Frame(body)
         right = ttk.Frame(body)
-        left.grid(row=0, column=0, sticky="nsew", padx=(0, 9))
-        right.grid(row=0, column=1, sticky="nsew", padx=(9, 0))
-        ttk.Label(left, text="回答", style="Section.TLabel").pack(anchor="w", pady=(0, 5))
+        left.grid(row=0, column=0, sticky="nsew", padx=(0, px(9)))
+        right.grid(row=0, column=1, sticky="nsew", padx=(px(9), 0))
+        ttk.Label(left, text="回答", style="Section.TLabel").pack(anchor="w", pady=(0, px(5)))
         answer_frame, self.answer = _text(left, rows=6, size=11)
         answer_frame.pack(fill="both", expand=True)
-        ttk.Label(right, text="检索原文", style="Section.TLabel").pack(anchor="w", pady=(0, 5))
+        ttk.Label(right, text="检索原文", style="Section.TLabel").pack(anchor="w", pady=(0, px(5)))
         source_frame, self.sources = _list(right, 4)
         source_frame.pack(fill="x")
         self.sources.bind("<<ListboxSelect>>", lambda event: self._show_source())
+        self.sources.bind("<Double-Button-1>", lambda event: self._open_source())
         location_row = ttk.Frame(right)
-        location_row.pack(fill="x", pady=(9, 3))
+        location_row.pack(fill="x", pady=(px(9), px(3)))
         ttk.Label(location_row, text="原文位置", style="Section.TLabel").pack(side="left")
         self.open_button = ttk.Button(location_row, text="打开原文件", command=self._open_source)
         self.open_button.pack(side="right")
         self.source_path = tk.StringVar()
         ttk.Entry(right, textvariable=self.source_path, state="readonly").pack(fill="x")
         self.location = tk.StringVar()
-        ttk.Label(right, textvariable=self.location, style="Hint.TLabel", anchor="w").pack(fill="x", pady=3)
+        ttk.Label(right, textvariable=self.location, style="Hint.TLabel", anchor="w").pack(fill="x", pady=px(3))
         excerpt_frame, self.excerpt = _text(right, rows=4)
         excerpt_frame.pack(fill="both", expand=True)
 
@@ -238,16 +283,16 @@ class Desktop:
         page = self.learn
         ttk.Label(page, text="学习范围", style="Title.TLabel").pack(anchor="w")
         ttk.Label(page, text="保存后扫描所选目录及其子目录。窗口打开期间，每 5 分钟检查一次更新。",
-                  style="Hint.TLabel").pack(anchor="w", pady=(3, 9))
+                  style="Hint.TLabel").pack(anchor="w", pady=(px(3), px(9)))
         # Pack the action row first so it remains visible on shorter screens.
         actions = ttk.Frame(page)
-        actions.pack(side="bottom", fill="x", pady=(9, 0))
+        actions.pack(side="bottom", fill="x", pady=(px(9), 0))
         ttk.Button(actions, text="保存并学习", style="Accent.TButton", command=self.save).pack(side="left")
-        ttk.Button(actions, text="立即重新扫描", command=self.rescan).pack(side="left", padx=7)
+        ttk.Button(actions, text="立即重新扫描", command=self.rescan).pack(side="left", padx=px(7))
         ttk.Button(actions, text="前往问答", command=self._go_to_questions).pack(side="right")
 
-        monitor = ttk.LabelFrame(page, text="学习进度", padding=(10, 6))
-        monitor.pack(side="bottom", fill="x", pady=(6, 0))
+        monitor = ttk.LabelFrame(page, text="学习进度", padding=(px(10), px(6)))
+        monitor.pack(side="bottom", fill="x", pady=(px(6), 0))
         monitor.columnconfigure(0, weight=1)
         self.phase = tk.StringVar(value="等待学习")
         self.elapsed = tk.StringVar()
@@ -256,11 +301,11 @@ class Desktop:
         ttk.Label(monitor, textvariable=self.phase, style="Section.TLabel").grid(row=0, column=0, sticky="w")
         ttk.Label(monitor, textvariable=self.elapsed, style="Hint.TLabel").grid(row=0, column=1, sticky="e")
         self.progress_bar = ttk.Progressbar(monitor, maximum=100)
-        self.progress_bar.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(4, 3))
+        self.progress_bar.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(px(4), px(3)))
         ttk.Label(monitor, textvariable=self.progress_counts, style="Hint.TLabel").grid(
             row=2, column=0, columnspan=2, sticky="w")
         ttk.Entry(monitor, textvariable=self.current_file, state="readonly").grid(
-            row=3, column=0, columnspan=2, sticky="ew", pady=(3, 0))
+            row=3, column=0, columnspan=2, sticky="ew", pady=(px(3), 0))
         self.pulsing = False
 
         selection = ttk.Frame(page)
@@ -268,26 +313,26 @@ class Desktop:
         selection.columnconfigure(0, weight=1)
         selection.rowconfigure(0, weight=1)
         folders = ttk.Frame(selection)
-        folders.grid(row=0, column=0, sticky="nsew", padx=(0, 12))
+        folders.grid(row=0, column=0, sticky="nsew", padx=(0, px(12)))
         formats = ttk.Frame(selection)
         formats.grid(row=0, column=1, sticky="nw")
         controls = ttk.Frame(folders)
         controls.pack(fill="x")
         ttk.Label(controls, text="学习目录", style="Section.TLabel").pack(side="left")
         ttk.Button(controls, text="移除所选", command=self._remove_roots).pack(side="right")
-        ttk.Button(controls, text="添加目录…", command=self._add_root).pack(side="right", padx=6)
+        ttk.Button(controls, text="添加目录…", command=self._add_root).pack(side="right", padx=px(6))
         dirs_frame, self.directories = _list(folders, 4, multiple=True, horizontal=True)
-        dirs_frame.pack(fill="both", expand=True, pady=(4, 8))
+        dirs_frame.pack(fill="both", expand=True, pady=(px(4), px(8)))
         for path in self.roots:
             self.directories.insert("end", path)
         ttk.Label(formats, text="文档格式", style="Section.TLabel").pack(anchor="w")
         checks = ttk.Frame(formats)
-        checks.pack(fill="x", pady=(3, 4))
+        checks.pack(fill="x", pady=(px(3), px(4)))
         self.choices = {}
         for i, ext in enumerate(FORMATS):
             self.choices[ext] = tk.BooleanVar(value=ext in self.extensions)
             ttk.Checkbutton(checks, text=ext[1:].upper(), variable=self.choices[ext],
-                            command=self._dirty).grid(row=i // 3, column=i % 3, sticky="w", padx=(0, 5))
+                            command=self._dirty).grid(row=i // 3, column=i % 3, sticky="w", padx=(0, px(5)))
 
     def _go_to_questions(self):
         self.tabs.select(self.qa)
@@ -327,16 +372,26 @@ class Desktop:
             label = f"{pct}% · 已处理 {done}/{total} 份" if total else "未找到匹配文档"
             self.progress_counts.set(f"{label}   已学习 {event['indexed']}   无变化 {event['unchanged']}"
                                      f"   失败 {event['failed']}   移除 {event['removed']}")
+            # Remaining time from the observed pace; only meaningful once some files are done.
+            self.eta_seconds = None
+            if phase in {"parse", "encode", "write"} and done + fraction >= 0.5 and self.scan_started is not None:
+                spent = time.monotonic() - self.scan_started
+                self.eta_seconds = max(0, spent * (total - done - fraction) / (done + fraction))
         if phase in {"parse", "encode", "write"}:
             self.status.set(f"{title} · {Path(event['path']).name}")
 
     def _update_elapsed(self):
         if self.scan_started is not None:
             seconds = int(time.monotonic() - self.scan_started)
-            self.elapsed.set(f"已用 {seconds // 60:02d}:{seconds % 60:02d}")
+            text = f"已用 {seconds // 60:02d}:{seconds % 60:02d}"
+            if self.eta_seconds is not None:
+                remaining = int(self.eta_seconds)
+                text += f" · 预计剩余 {remaining // 60:02d}:{remaining % 60:02d}"
+            self.elapsed.set(text)
 
     def _finish_clock(self):
-        self._update_elapsed()
+        self.eta_seconds = None
+        self._update_elapsed()            # final "已用" without a remaining-time guess
         self.scan_started = None
         if self.pulsing:
             self.progress_bar.stop()
@@ -429,11 +484,13 @@ class Desktop:
             self.next_question = None
             self.ask_button.state(["disabled"])
             self.status.set("正在检索文档…")
+            self.answer_started = time.monotonic()
         elif self.scan_pending:
             work, question = "scan", None
             self.scan_pending = False
             self.status.set("正在检查文档更新…")
             self.scan_started = time.monotonic()
+            self.eta_seconds = None
             self._learning_progress(dict(phase="discover", found=0, unchanged=0))
         else:
             self.ask_button.state(["!disabled"])
@@ -478,13 +535,31 @@ class Desktop:
         progress("正在根据原文生成回答…")
         return self.models.answer(question, hits), hits
 
+    def _cancel(self):
+        """Escape: pause the running scan, or drop the question being answered."""
+        if self.active == "scan" and not self.cancel.is_set():
+            self.aborted = "scan"
+            self.cancel.set()
+            self.scan_pending = False
+            self.phase.set("正在暂停学习…")
+            self.status.set("正在暂停学习，按 F5 可继续。")
+        elif self.active == "ask" and not self.cancel.is_set():
+            self.aborted = "ask"
+            self.cancel.set()
+            self.answer_clock.set("正在取消…")
+            getattr(self.models, "abort", lambda: None)()  # a generation in flight would otherwise run on
+
     def _poll(self):
         with self.progress_lock:
             latest, self.latest_progress = self.latest_progress, None
+        self.ticks += 1
         if self.active == "scan":
             self._update_elapsed()
             if latest and latest[0] is self.cancel and not self.cancel.is_set():
                 self._learning_progress(latest[1])
+        elif self.active == "ask" and self.answer_started is not None:
+            self.answer_clock.set(f"查询中 · {time.monotonic() - self.answer_started:.0f} 秒")
+        self.dot.configure(foreground=(TEAL if self.ticks // 4 % 2 else PALE) if self.active else EDGE)
         while True:
             try:
                 event, revision, result = self.events.get_nowait()
@@ -496,9 +571,13 @@ class Desktop:
                     self.status.set(str(result).replace("\n", " ")[:130])
                 continue
             work, self.active = self.active, None
+            aborted, self.aborted = self.aborted, None
             if work == "scan":
                 self._finish_clock()
-                if not current:
+                if aborted == "scan":
+                    self.phase.set("学习已暂停 · 按 F5 继续")
+                    self.status.set("学习已暂停。按 F5 立即继续，或等待下一次定时检查。")
+                elif not current:
                     self.phase.set("学习已暂停" if self.next_question else "正在切换学习范围")
             if current:
                 if event == "error":
@@ -513,22 +592,32 @@ class Desktop:
                     self._scan_complete(result)
                 else:
                     self._display_answer(*result)
+            elif work == "ask" and aborted == "ask":
+                self._clear_evidence("已取消本次提问。")
+                self.status.set("已取消本次提问。")
             self.ask_button.state(["!disabled"])
         self._dispatch()
-        self.root.after(100, self._poll)
+        self.root.after(POLL_ACTIVE_MS if self.active else POLL_IDLE_MS, self._poll)
 
     def _refresh_stats(self):
         try:
-            stats = self.library.stats()
-            self.stats.set(f"{stats['files']} 份文档   ·   {stats['chunks']} 个片段")
+            self.stats.set(self._stats_text(self.library.stats()))
         except Exception as exc:
             self.stats.set("索引暂不可读")
             self._status_detail("读取索引失败", str(exc))
 
+    @staticmethod
+    def _stats_text(stats):
+        text = f"{stats['files']:,} 份文档   ·   {stats['chunks']:,} 个片段"
+        size = stats.get("size") or 0
+        if size >= 1 << 30:
+            text += f"   ·   {size / (1 << 30):.1f} GB"
+        return text
+
     def _scan_complete(self, result):
         self._learning_progress({**result, "phase": "complete"})
         if "files" in result and "chunks" in result:
-            self.stats.set(f"{result['files']} 份文档   ·   {result['chunks']} 个片段")
+            self.stats.set(self._stats_text(result))
         else:
             self._refresh_stats()
         stamp = time.strftime("%H:%M")
@@ -552,14 +641,14 @@ class Desktop:
         window = tk.Toplevel(self.root)
         window.title("学习与问答状态")
         window.transient(self.root)
-        window.geometry("640x350")
+        window.geometry(f"{px(640)}x{px(350)}")
         box, widget = _text(window, rows=10)
-        box.pack(fill="both", expand=True, padx=12, pady=12)
+        box.pack(fill="both", expand=True, padx=px(12), pady=px(12))
         status = self.status.get()
         detail = self.details
         _write(widget, detail if detail.startswith(status) else
                status + ("\n\n最近一次记录\n" + detail if detail else ""))
-        ttk.Button(window, text="关闭", command=window.destroy).pack(pady=(0, 10))
+        ttk.Button(window, text="关闭", command=window.destroy).pack(pady=(0, px(10)))
 
     def _clear_evidence(self, message):
         self.hits = []
@@ -567,11 +656,15 @@ class Desktop:
         self.source_path.set("")
         self.location.set("")
         self.open_button.state(["disabled"])
+        if hasattr(self, "answer_clock"):
+            self.answer_clock.set("")
         _write(self.answer, message)
         _write(self.excerpt, "")
 
     def _display_answer(self, answer, hits):
         self._clear_evidence(answer)
+        if self.answer_started is not None:
+            self.answer_clock.set(f"完成 · {time.monotonic() - self.answer_started:.1f} 秒")
         self.hits = hits
         for index, hit in enumerate(hits):
             self.sources.insert("end", f"[{index + 1}]  {Path(hit['path']).name}  ·  {hit['location']}")
