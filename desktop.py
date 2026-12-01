@@ -1,0 +1,534 @@
+"""Portable, local-only Tk desktop interface."""
+
+import json
+import os
+import queue
+import re
+import tempfile
+import threading
+import time
+from pathlib import Path
+import tkinter as tk
+from tkinter import filedialog, messagebox, ttk
+
+
+FORMATS = (".pdf", ".docx", ".xlsx", ".pptx", ".md", ".txt", ".csv")
+INTERVAL_MS = 5 * 60 * 1000
+FONT = "Microsoft YaHei UI"
+INK = "#192d31"
+MUTED = "#52696b"
+PAPER = "#f6f8f6"
+WHITE = "#ffffff"
+TEAL = "#12665e"
+EDGE = "#c4d1cd"
+
+
+def _same_path(value):
+    return os.path.normcase(os.path.abspath(value))
+
+
+def _in_scope(path, roots, extensions):
+    candidate = Path(path)
+    if candidate.suffix.lower() not in extensions:
+        return False
+    try:
+        target = candidate.resolve(strict=True)
+        return target.is_file() and any(target.is_relative_to(root) for root in roots)
+    except (OSError, RuntimeError):
+        return False
+
+
+def _load_settings(path):
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return [], list(FORMATS), False
+    if not isinstance(data, dict):
+        raise ValueError("设置文件的格式有误。")
+    roots, extensions = data.get("roots"), data.get("extensions")
+    if not isinstance(roots, list) or not all(isinstance(p, str) and Path(p).is_absolute() for p in roots):
+        raise ValueError("设置文件中的目录列表有误。")
+    if not isinstance(extensions, list) or not all(ext in FORMATS for ext in extensions):
+        raise ValueError("设置文件中的文档格式有误。")
+    return list(dict.fromkeys(roots)), list(dict.fromkeys(extensions)), True
+
+
+def _save_settings(path, roots, extensions):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = json.dumps({"roots": roots, "extensions": extensions}, indent=2, ensure_ascii=False)
+    output = tempfile.NamedTemporaryFile(dir=path.parent, prefix="settings-", suffix=".tmp",
+                                         encoding="utf-8", mode="w", delete=False)
+    temporary = Path(output.name)
+    try:
+        with output:
+            output.write(payload + "\n")
+            output.flush()
+            os.fsync(output.fileno())
+        os.replace(temporary, path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def _text(parent, *, rows, size=10, background=WHITE):
+    frame = ttk.Frame(parent)
+    widget = tk.Text(frame, height=rows, width=1, wrap="word", relief="flat",
+                     background=background, foreground=INK, font=(FONT, size),
+                     spacing1=2, spacing3=3, padx=10, pady=7, state="disabled",
+                     highlightthickness=1, highlightbackground=EDGE, highlightcolor=TEAL)
+    scroll = ttk.Scrollbar(frame, orient="vertical", command=widget.yview)
+    widget.configure(yscrollcommand=scroll.set)
+    widget.pack(side="left", fill="both", expand=True)
+    scroll.pack(side="right", fill="y")
+    return frame, widget
+
+
+def _list(parent, rows, multiple=False, horizontal=False):
+    frame = ttk.Frame(parent)
+    frame.columnconfigure(0, weight=1)
+    frame.rowconfigure(0, weight=1)
+    widget = tk.Listbox(frame, height=rows, width=1, activestyle="none", exportselection=False,
+                        selectmode="extended" if multiple else "browse", font=(FONT, 10),
+                        foreground=INK, background=WHITE, selectforeground=INK,
+                        selectbackground="#cee8dd", borderwidth=0, highlightthickness=1,
+                        highlightbackground=EDGE, highlightcolor=TEAL)
+    widget.grid(row=0, column=0, sticky="nsew")
+    scroll = ttk.Scrollbar(frame, orient="vertical", command=widget.yview)
+    scroll.grid(row=0, column=1, sticky="ns")
+    widget.configure(yscrollcommand=scroll.set)
+    if horizontal:
+        across = ttk.Scrollbar(frame, orient="horizontal", command=widget.xview)
+        across.grid(row=1, column=0, sticky="ew")
+        widget.configure(xscrollcommand=across.set)
+    return frame, widget
+
+
+def _write(widget, text):
+    widget.configure(state="normal")
+    widget.delete("1.0", "end")
+    widget.insert("1.0", text)
+    widget.configure(state="disabled")
+
+
+class Desktop:
+    def __init__(self, root, library, models, data_dir):
+        self.root, self.library, self.models = root, library, models
+        self.config_path = Path(data_dir) / "settings.json"
+        self.events = queue.Queue()
+        self.stopping = threading.Event()
+        self.cancel = threading.Event()
+        self.revision = 0
+        self.active = None
+        self.next_question = None
+        self.hits = []
+        self.details = ""
+        config_error = ""
+        try:
+            self.roots, self.extensions, self.configured = _load_settings(self.config_path)
+        except (ValueError, OSError) as exc:
+            self.roots, self.extensions, self.configured = [], list(FORMATS), False
+            config_error = f"读取设置失败，请重新选择学习目录并保存。\n{exc}"
+        self.scan_pending = self.configured
+
+        self._layout()
+        self._clear_evidence("提问后，可以在这里查看回答和引用。")
+        if not self.roots:
+            self.tabs.select(self.learn)
+        self.status.set("请选择学习目录，然后保存。" if not self.roots else "正在准备知识库…")
+        self._refresh_stats()
+        if config_error:
+            self._status_detail("读取设置失败", config_error)
+        self.root.protocol("WM_DELETE_WINDOW", self.close)
+        self.root.after(80, self._poll)
+        self.root.after(INTERVAL_MS, self._periodic)
+
+    def _layout(self):
+        root = self.root
+        root.title("LearnEvery · 本地知识库")
+        width = min(1080, root.winfo_screenwidth() - 30)
+        height = min(760, root.winfo_screenheight() - 85)
+        root.geometry(f"{width}x{height}")
+        root.minsize(min(width, 740), min(height, 550))
+        root.configure(background=PAPER)
+        style = ttk.Style(root)
+        style.theme_use("clam")
+        style.configure(".", font=(FONT, 10), foreground=INK, background=PAPER)
+        style.configure("TButton", padding=(12, 6))
+        style.configure("Accent.TButton", foreground=WHITE, background=TEAL, bordercolor=TEAL,
+                        focuscolor=WHITE, lightcolor=TEAL, darkcolor=TEAL, padding=(16, 7))
+        style.map("Accent.TButton", background=[("disabled", "#809793"), ("active", "#0d504b")])
+        style.configure("Title.TLabel", font=(FONT, 17, "bold"))
+        style.configure("Section.TLabel", font=(FONT, 11, "bold"))
+        style.configure("Hint.TLabel", font=(FONT, 9), foreground=MUTED)
+        style.configure("TNotebook", borderwidth=0, tabmargins=(0, 0, 0, 0))
+        style.configure("TNotebook.Tab", padding=(18, 7), font=(FONT, 10, "bold"))
+        style.map("TNotebook.Tab", foreground=[("selected", TEAL)], background=[("selected", WHITE)])
+
+        bar = tk.Frame(root, background="#173d3b", padx=20, pady=10)
+        bar.pack(fill="x")
+        tk.Label(bar, text="LearnEvery", font=("Segoe UI", 18, "bold"), background="#173d3b",
+                 foreground=WHITE).pack(side="left")
+        tk.Label(bar, text="本地知识库", font=(FONT, 11), foreground="#d2e6df",
+                 background="#173d3b", padx=12).pack(side="left")
+        self.stats = tk.StringVar()
+        tk.Label(bar, textvariable=self.stats, font=(FONT, 9), foreground="#d2e6df",
+                 background="#173d3b").pack(side="right")
+
+        footer = ttk.Frame(root, padding=(14, 6))
+        footer.pack(side="bottom", fill="x")
+        self.status = tk.StringVar()
+        self.detail_button = ttk.Button(footer, text="查看状态", command=self._show_details)
+        self.detail_button.pack(side="right")
+        ttk.Label(footer, textvariable=self.status, style="Hint.TLabel", anchor="w").pack(
+            side="left", fill="x", expand=True)
+
+        self.tabs = ttk.Notebook(root)
+        self.tabs.pack(side="top", fill="both", expand=True, padx=14, pady=(12, 0))
+        self.qa = ttk.Frame(self.tabs, padding=(15, 12))
+        self.learn = ttk.Frame(self.tabs, padding=(15, 12))
+        self.tabs.add(self.qa, text="知识库问答")
+        self.tabs.add(self.learn, text="学习我的电脑")
+        self._questions_layout()
+        self._learning_layout()
+
+    def _questions_layout(self):
+        page = self.qa
+        page.columnconfigure(0, weight=1)
+        page.rowconfigure(2, weight=1)
+        ttk.Label(page, text="向本地文档提问", style="Title.TLabel").grid(row=0, column=0, sticky="w")
+        composer = ttk.Frame(page)
+        composer.grid(row=1, column=0, sticky="ew", pady=(8, 15))
+        self.question = ttk.Entry(composer, font=(FONT, 12))
+        self.question.pack(side="left", fill="both", expand=True, padx=(0, 8))
+        self.question.bind("<Return>", lambda event: self.ask())
+        self.ask_button = ttk.Button(composer, text="提问", style="Accent.TButton", command=self.ask)
+        self.ask_button.pack(side="right")
+
+        body = ttk.Frame(page)
+        body.grid(row=2, column=0, sticky="nsew")
+        body.columnconfigure(0, weight=5, uniform="panes")
+        body.columnconfigure(1, weight=4, uniform="panes")
+        body.rowconfigure(0, weight=1)
+        left = ttk.Frame(body)
+        right = ttk.Frame(body)
+        left.grid(row=0, column=0, sticky="nsew", padx=(0, 9))
+        right.grid(row=0, column=1, sticky="nsew", padx=(9, 0))
+        ttk.Label(left, text="回答", style="Section.TLabel").pack(anchor="w", pady=(0, 5))
+        answer_frame, self.answer = _text(left, rows=6, size=11)
+        answer_frame.pack(fill="both", expand=True)
+        ttk.Label(right, text="检索原文", style="Section.TLabel").pack(anchor="w", pady=(0, 5))
+        source_frame, self.sources = _list(right, 4)
+        source_frame.pack(fill="x")
+        self.sources.bind("<<ListboxSelect>>", lambda event: self._show_source())
+        location_row = ttk.Frame(right)
+        location_row.pack(fill="x", pady=(9, 3))
+        ttk.Label(location_row, text="原文位置", style="Section.TLabel").pack(side="left")
+        self.open_button = ttk.Button(location_row, text="打开原文件", command=self._open_source)
+        self.open_button.pack(side="right")
+        self.source_path = tk.StringVar()
+        ttk.Entry(right, textvariable=self.source_path, state="readonly").pack(fill="x")
+        self.location = tk.StringVar()
+        ttk.Label(right, textvariable=self.location, style="Hint.TLabel", anchor="w").pack(fill="x", pady=3)
+        excerpt_frame, self.excerpt = _text(right, rows=4)
+        excerpt_frame.pack(fill="both", expand=True)
+
+    def _learning_layout(self):
+        page = self.learn
+        ttk.Label(page, text="学习范围", style="Title.TLabel").pack(anchor="w")
+        ttk.Label(page, text="保存后扫描所选目录及其子目录。窗口打开期间，每 5 分钟检查一次更新。",
+                  style="Hint.TLabel").pack(anchor="w", pady=(3, 9))
+        # Pack the action row first so it remains visible on shorter screens.
+        actions = ttk.Frame(page)
+        actions.pack(side="bottom", fill="x", pady=(9, 0))
+        ttk.Button(actions, text="保存并学习", style="Accent.TButton", command=self.save).pack(side="left")
+        ttk.Button(actions, text="立即重新扫描", command=self.rescan).pack(side="left", padx=7)
+        ttk.Button(actions, text="前往问答", command=self._go_to_questions).pack(side="right")
+
+        controls = ttk.Frame(page)
+        controls.pack(fill="x")
+        ttk.Label(controls, text="学习目录", style="Section.TLabel").pack(side="left")
+        ttk.Button(controls, text="移除所选", command=self._remove_roots).pack(side="right")
+        ttk.Button(controls, text="添加目录…", command=self._add_root).pack(side="right", padx=6)
+        dirs_frame, self.directories = _list(page, 4, multiple=True, horizontal=True)
+        dirs_frame.pack(fill="both", expand=True, pady=(4, 8))
+        for path in self.roots:
+            self.directories.insert("end", path)
+        ttk.Label(page, text="文档格式", style="Section.TLabel").pack(anchor="w")
+        checks = ttk.Frame(page)
+        checks.pack(fill="x", pady=(3, 4))
+        self.choices = {}
+        for ext in FORMATS:
+            self.choices[ext] = tk.BooleanVar(value=ext in self.extensions)
+            ttk.Checkbutton(checks, text=ext[1:].upper(), variable=self.choices[ext],
+                            command=self._dirty).pack(side="left", padx=(0, 9))
+
+    def _go_to_questions(self):
+        self.tabs.select(self.qa)
+        self.question.focus_set()
+
+    def _add_root(self):
+        selected = filedialog.askdirectory(parent=self.root, title="选择用于学习的目录", mustexist=True)
+        if selected:
+            path = str(Path(selected))
+            if _same_path(path) not in {_same_path(p) for p in self.directories.get(0, "end")}:
+                self.directories.insert("end", path)
+                self.directories.see("end")
+                self._dirty()
+
+    def _remove_roots(self):
+        selected = self.directories.curselection()
+        for index in reversed(selected):
+            self.directories.delete(index)
+        if selected:
+            self._dirty()
+
+    def _dirty(self):
+        self.status.set("学习范围有修改，点击“保存并学习”后生效。")
+
+    def save(self):
+        roots = list(self.directories.get(0, "end"))
+        extensions = [ext for ext, enabled in self.choices.items() if enabled.get()]
+        try:
+            _save_settings(self.config_path, roots, extensions)
+        except OSError as exc:
+            self._status_detail("保存失败", f"请检查数据目录的写入权限。\n{exc}")
+            return
+        self.roots, self.extensions, self.configured = roots, extensions, True
+        self.revision += 1
+        self.cancel.set()
+        self.next_question = None
+        self.scan_pending = True
+        self._clear_evidence("学习范围已保存，可以重新提问。")
+        self.status.set("设置已保存，正在准备扫描…")
+        self._dispatch()
+
+    def rescan(self):
+        if not self.configured:
+            self.status.set("请先保存学习范围。")
+            return
+        if self.active == "scan" and not self.cancel.is_set():
+            self.status.set("正在扫描已保存的学习范围…")
+            return
+        self.scan_pending = True
+        self.status.set("已安排重新扫描。")
+        self._dispatch()
+
+    def _periodic(self):
+        if self.configured and self.active != "scan":
+            self.scan_pending = True
+            self._dispatch()
+        self.root.after(INTERVAL_MS, self._periodic)
+
+    def ask(self):
+        question = self.question.get().strip()
+        if self.active == "ask" or self.next_question is not None:
+            return
+        if not question:
+            self.question.focus_set()
+            self.status.set("请输入想在文档中查找的问题。")
+            return
+        if not self.roots or not self.extensions:
+            self.tabs.select(self.learn)
+            self.status.set("请先选择学习目录及文档格式，然后保存。")
+            return
+        self.next_question = question
+        self.ask_button.state(["disabled"])
+        self._clear_evidence("正在查询本地知识库…")
+        if self.active == "scan":
+            self.cancel.set()
+            self.scan_pending = True
+            self.status.set("正在暂停扫描，随后处理问题…")
+        self._dispatch()
+
+    def _dispatch(self):
+        if self.active or self.stopping.is_set():
+            return
+        revision = self.revision
+        roots, extensions = self.roots.copy(), self.extensions.copy()
+        cancel = self.cancel = threading.Event()
+        if self.next_question:
+            work, question = "ask", self.next_question
+            self.next_question = None
+            self.ask_button.state(["disabled"])
+            self.status.set("正在检索文档…")
+        elif self.scan_pending:
+            work, question = "scan", None
+            self.scan_pending = False
+            self.status.set("正在检查文档更新…")
+        else:
+            self.ask_button.state(["!disabled"])
+            return
+        self.active = work
+
+        def run_task():
+            last_progress = 0.0
+
+            def progress(message):
+                nonlocal last_progress
+                now = time.monotonic()
+                if not cancel.is_set() and (work != "scan" or now - last_progress >= 0.3):
+                    self.events.put(("progress", revision, str(message)))
+                    last_progress = now
+
+            try:
+                if work == "scan":
+                    result = self.library.sync(roots, extensions, embed=self.models.embed,
+                                               progress=progress, cancelled=cancel.is_set)
+                else:
+                    result = self._query(question, roots, extensions, cancel, progress)
+                self.events.put(("done", revision, result))
+            except Exception as exc:
+                self.events.put(("error", revision, str(exc) or type(exc).__name__))
+
+        threading.Thread(target=run_task, name=f"LearnEvery-{work}", daemon=True).start()
+
+    def _query(self, question, roots, extensions, cancel, progress):
+        if not self.library.stats().get("chunks"):
+            return "知识库中还没有可检索的内容。请在“学习我的电脑”中查看扫描状态。", []
+        vector = self.models.query_vector(question)
+        if cancel.is_set():
+            return "", []
+        proposed = self.library.search(question, vector, limit=6)
+        scope = [Path(root).resolve() for root in roots]
+        hits = [hit for hit in proposed if _in_scope(hit["path"], scope, extensions)]
+        if cancel.is_set():
+            return "", []
+        progress("正在根据原文生成回答…")
+        return self.models.answer(question, hits), hits
+
+    def _poll(self):
+        while True:
+            try:
+                event, revision, result = self.events.get_nowait()
+            except queue.Empty:
+                break
+            current = revision == self.revision and not self.cancel.is_set()
+            if event == "progress":
+                if current:
+                    self.status.set(str(result).replace("\n", " ")[:130])
+                continue
+            work, self.active = self.active, None
+            if current:
+                if event == "error":
+                    label = "扫描失败" if work == "scan" else "提问失败"
+                    hint = "请检查所选目录、模型和本地运行时，然后重试。"
+                    self._status_detail(label, f"{hint}\n\n{result}")
+                    if work == "ask":
+                        self._clear_evidence(f"{label}。{hint}\n\n{result}")
+                elif work == "scan":
+                    self._scan_complete(result)
+                else:
+                    self._display_answer(*result)
+            self.ask_button.state(["!disabled"])
+        self._dispatch()
+        self.root.after(100, self._poll)
+
+    def _refresh_stats(self):
+        try:
+            stats = self.library.stats()
+            self.stats.set(f"{stats['files']} 份文档   ·   {stats['chunks']} 个片段")
+        except Exception as exc:
+            self.stats.set("索引暂不可读")
+            self._status_detail("读取索引失败", str(exc))
+
+    def _scan_complete(self, result):
+        if "files" in result and "chunks" in result:
+            self.stats.set(f"{result['files']} 份文档   ·   {result['chunks']} 个片段")
+        else:
+            self._refresh_stats()
+        stamp = time.strftime("%H:%M")
+        errors = result.get("errors") or []
+        counts = (f"已学习 {result.get('indexed', 0)} 份，"
+                  f"无变化 {result.get('unchanged', 0)} 份，移除 {result.get('removed', 0)} 份。")
+        if errors:
+            items = errors.items() if isinstance(errors, dict) else errors
+            detail = "\n".join(map(str, items)) if isinstance(errors, (list, dict, tuple)) else str(errors)
+            self._status_detail(f"{stamp} 扫描结束，部分文档未能处理", counts + "\n\n" + detail)
+        else:
+            self.status.set(f"{stamp} 扫描完成。{self.stats.get()}")
+            self.details = self.status.get() + "\n" + counts
+
+    def _status_detail(self, summary, detail):
+        self.status.set(summary + "，请查看状态。")
+        self.details = self.status.get() + "\n\n" + detail
+
+    def _show_details(self):
+        window = tk.Toplevel(self.root)
+        window.title("学习与问答状态")
+        window.transient(self.root)
+        window.geometry("640x350")
+        box, widget = _text(window, rows=10)
+        box.pack(fill="both", expand=True, padx=12, pady=12)
+        status = self.status.get()
+        detail = self.details
+        _write(widget, detail if detail.startswith(status) else
+               status + ("\n\n最近一次记录\n" + detail if detail else ""))
+        ttk.Button(window, text="关闭", command=window.destroy).pack(pady=(0, 10))
+
+    def _clear_evidence(self, message):
+        self.hits = []
+        self.sources.delete(0, "end")
+        self.source_path.set("")
+        self.location.set("")
+        self.open_button.state(["disabled"])
+        _write(self.answer, message)
+        _write(self.excerpt, "")
+
+    def _display_answer(self, answer, hits):
+        self._clear_evidence(answer)
+        self.hits = hits
+        for index, hit in enumerate(hits):
+            self.sources.insert("end", f"[{index + 1}]  {Path(hit['path']).name}  ·  {hit['location']}")
+        self.answer.configure(state="normal")
+        citations = []
+        for match in re.finditer(r"\[(\d+)\]", answer):
+            index = int(match[1]) - 1
+            if 0 <= index < len(hits):
+                citations.append(index)
+                tag = f"source_{index}"
+                self.answer.tag_add(tag, f"1.0+{match.start()}c", f"1.0+{match.end()}c")
+                self.answer.tag_configure(tag, foreground=TEAL, underline=True)
+                self.answer.tag_bind(tag, "<Button-1>", lambda event, i=index: self._choose_source(i))
+        self.answer.configure(state="disabled")
+        if hits:
+            self._choose_source(citations[0] if citations else 0)
+        self.status.set("回答完成。点击引用编号可查看对应原文。" if citations else "本次查询缺少可引用的证据。")
+
+    def _choose_source(self, index):
+        self.sources.selection_clear(0, "end")
+        self.sources.selection_set(index)
+        self.sources.see(index)
+        self._show_source()
+
+    def _show_source(self):
+        selected = self.sources.curselection()
+        if not selected:
+            return
+        hit = self.hits[selected[0]]
+        self.source_path.set(str(hit["path"]))
+        self.location.set(str(hit["location"]))
+        _write(self.excerpt, hit["text"])
+        self.open_button.state(["!disabled"])
+
+    def _open_source(self):
+        path = self.source_path.get()
+        try:
+            if not _in_scope(path, [Path(p).resolve() for p in self.roots], self.extensions):
+                raise OSError("文件已移动、删除或已离开学习范围。请重新扫描。")
+            os.startfile(path)
+        except OSError as exc:
+            messagebox.showerror("无法打开文件", str(exc), parent=self.root)
+
+    def close(self):
+        self.stopping.set()
+        self.cancel.set()
+        self.root.destroy()
+
+
+def run(library, models, data_dir: Path):
+    root = tk.Tk()
+    desktop = Desktop(root, library, models, data_dir)
+    try:
+        root.mainloop()
+    finally:
+        desktop.stopping.set()
+        desktop.cancel.set()

@@ -1,0 +1,114 @@
+{
+  "fixture": "中文合成冒烟样例，仅用于回归检查",
+  "file_count": 6,
+  "chunks": 8,
+  "index_seconds": 0.975,
+  "passed": 7,
+  "questions": [
+    {
+      "question": "出差住宾馆，每个人一晚最多能报多少钱？",
+      "expected_file": "差旅细则.md",
+      "expected_text": "480",
+      "ranked_files": [
+        "差旅细则.md",
+        "会务制度.txt",
+        "休假规定.txt",
+        "仓库清单.csv",
+        "研发纪要.md"
+      ],
+      "answer": "每个人一晚最多能报480元[1]",
+      "passed": true,
+      "seconds": 3.479
+    },
+    {
+      "question": "AC-771 这台设备归谁管？",
+      "expected_file": "仓库清单.csv",
+      "expected_text": "林青",
+      "ranked_files": [
+        "仓库清单.csv",
+        "仓库清单.csv",
+        "仓库清单.csv",
+        "研发纪要.md",
+        "休假规定.txt"
+      ],
+      "answer": "AC-771 这台设备归林青管[1]",
+      "passed": true,
+      "seconds": 1.994
+    },
+    {
+      "question": "远帆项目在哪儿试运行？",
+      "expected_file": "研发纪要.md",
+      "expected_text": "梧桐园区",
+      "ranked_files": [
+        "研发纪要.md",
+        "仓库清单.csv",
+        "会务制度.txt",
+        "仓库清单.csv",
+        "休假规定.txt"
+      ],
+      "answer": "远帆项目在梧桐园区试运行[1]",
+      "passed": true,
+      "seconds": 1.638
+    },
+    {
+      "question": "订内部培训的场地需要提前多久？",
+      "expected_file": "会务制度.txt",
+      "expected_text": "五",
+      "ranked_files": [
+        "会务制度.txt",
+        "归档说明.txt",
+        "差旅细则.md",
+        "休假规定.txt",
+        "研发纪要.md"
+      ],
+      "answer": "需要提前五天预约场地[1]",
+      "passed": true,
+      "seconds": 1.129
+    },
+    {
+      "question": "合同电子版要存多久？",
+      "expected_file": "归档说明.txt",
+      "expected_text": "八",
+      "ranked_files": [
+        "归档说明.txt",
+        "仓库清单.csv",
+        "休假规定.txt",
+        "差旅细则.md",
+        "会务制度.txt"
+      ],
+      "answer": "合同电子版要保存八年。[1]",
+      "passed": true,
+      "seconds": 1.464
+    },
+    {
+      "question": "公司给员工的餐补每天多少元？",
+      "expected_file": null,
+      "expected_text": null,
+      "ranked_files": [
+        "差旅细则.md",
+        "休假规定.txt",
+        "会务制度.txt",
+        "仓库清单.csv",
+        "研发纪要.md"
+      ],
+      "answer": "当前资料中没有足够的原文证据回答这个问题。",
+      "passed": true,
+      "seconds": 0.25
+    },
+    {
+      "question": "AC-771 的购买价格是多少？",
+      "expected_file": null,
+      "expected_text": null,
+      "ranked_files": [
+        "仓库清单.csv",
+        "仓库清单.csv",
+        "差旅细则.md",
+        "会务制度.txt",
+        "研发纪要.md"
+      ],
+      "answer": "当前资料中没有足够的原文证据回答这个问题。",
+      "passed": true,
+      "seconds": 0.22
+    }
+  ]
+}
