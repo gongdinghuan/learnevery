@@ -114,6 +114,9 @@ class Desktop:
         self.root, self.library, self.models = root, library, models
         self.config_path = Path(data_dir) / "settings.json"
         self.events = queue.Queue()
+        self.progress_lock = threading.Lock()
+        self.latest_progress = None
+        self.scan_started = None
         self.stopping = threading.Event()
         self.cancel = threading.Event()
         self.revision = 0
@@ -243,27 +246,102 @@ class Desktop:
         ttk.Button(actions, text="立即重新扫描", command=self.rescan).pack(side="left", padx=7)
         ttk.Button(actions, text="前往问答", command=self._go_to_questions).pack(side="right")
 
-        controls = ttk.Frame(page)
+        monitor = ttk.LabelFrame(page, text="学习进度", padding=(10, 6))
+        monitor.pack(side="bottom", fill="x", pady=(6, 0))
+        monitor.columnconfigure(0, weight=1)
+        self.phase = tk.StringVar(value="等待学习")
+        self.elapsed = tk.StringVar()
+        self.progress_counts = tk.StringVar(value="保存学习范围后开始扫描。")
+        self.current_file = tk.StringVar()
+        ttk.Label(monitor, textvariable=self.phase, style="Section.TLabel").grid(row=0, column=0, sticky="w")
+        ttk.Label(monitor, textvariable=self.elapsed, style="Hint.TLabel").grid(row=0, column=1, sticky="e")
+        self.progress_bar = ttk.Progressbar(monitor, maximum=100)
+        self.progress_bar.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(4, 3))
+        ttk.Label(monitor, textvariable=self.progress_counts, style="Hint.TLabel").grid(
+            row=2, column=0, columnspan=2, sticky="w")
+        ttk.Entry(monitor, textvariable=self.current_file, state="readonly").grid(
+            row=3, column=0, columnspan=2, sticky="ew", pady=(3, 0))
+        self.pulsing = False
+
+        selection = ttk.Frame(page)
+        selection.pack(fill="both", expand=True)
+        selection.columnconfigure(0, weight=1)
+        selection.rowconfigure(0, weight=1)
+        folders = ttk.Frame(selection)
+        folders.grid(row=0, column=0, sticky="nsew", padx=(0, 12))
+        formats = ttk.Frame(selection)
+        formats.grid(row=0, column=1, sticky="nw")
+        controls = ttk.Frame(folders)
         controls.pack(fill="x")
         ttk.Label(controls, text="学习目录", style="Section.TLabel").pack(side="left")
         ttk.Button(controls, text="移除所选", command=self._remove_roots).pack(side="right")
         ttk.Button(controls, text="添加目录…", command=self._add_root).pack(side="right", padx=6)
-        dirs_frame, self.directories = _list(page, 4, multiple=True, horizontal=True)
+        dirs_frame, self.directories = _list(folders, 4, multiple=True, horizontal=True)
         dirs_frame.pack(fill="both", expand=True, pady=(4, 8))
         for path in self.roots:
             self.directories.insert("end", path)
-        ttk.Label(page, text="文档格式", style="Section.TLabel").pack(anchor="w")
-        checks = ttk.Frame(page)
+        ttk.Label(formats, text="文档格式", style="Section.TLabel").pack(anchor="w")
+        checks = ttk.Frame(formats)
         checks.pack(fill="x", pady=(3, 4))
         self.choices = {}
-        for ext in FORMATS:
+        for i, ext in enumerate(FORMATS):
             self.choices[ext] = tk.BooleanVar(value=ext in self.extensions)
             ttk.Checkbutton(checks, text=ext[1:].upper(), variable=self.choices[ext],
-                            command=self._dirty).pack(side="left", padx=(0, 9))
+                            command=self._dirty).grid(row=i // 3, column=i % 3, sticky="w", padx=(0, 5))
 
     def _go_to_questions(self):
         self.tabs.select(self.qa)
         self.question.focus_set()
+
+    def _learning_progress(self, event):
+        phase = event["phase"]
+        discovering = phase == "discover"
+        if discovering != self.pulsing:
+            self.progress_bar.stop()
+            self.progress_bar.configure(mode="indeterminate" if discovering else "determinate")
+            if discovering:
+                self.progress_bar.start(65)
+            self.pulsing = discovering
+        self.current_file.set(event.get("path", ""))
+        stages = {"discover": "正在扫描目录", "parse": "正在解析文档", "encode": "正在生成或复用向量",
+                  "write": "正在写入索引", "reconcile": "正在核对已移除的文件",
+                  "complete": "本次学习完成", "paused": "学习已暂停", "error": "学习中断"}
+        title = stages[phase]
+        if phase == "complete" and event.get("errors"):
+            title = "本次学习结束，有异常 · 点击「查看状态」"
+        if phase == "parse":
+            title += f" · 已读取 {event['parts_done']} 个片段"
+        if phase == "encode":
+            title += f" · 当前文件 {event['parts_done']} / {event['parts_total']} 个片段"
+        self.phase.set(title)
+        if discovering:
+            self.progress_counts.set(f"已发现 {event['found']} 份文档 · 已识别无变化 {event['unchanged']} 份")
+        elif event.get("total") is not None:
+            total = event["total"]
+            done = event.get("done", event["indexed"] + event["unchanged"] + event["failed"])
+            fraction = event["parts_done"] / event["parts_total"] if phase == "encode" else 0
+            pct = min(99, int(100 * (done + fraction) / max(1, total)))
+            if phase == "complete":
+                pct = 100 if total else 0
+            self.progress_bar.configure(value=pct)
+            label = f"{pct}% · 已处理 {done}/{total} 份" if total else "未找到匹配文档"
+            self.progress_counts.set(f"{label}   已学习 {event['indexed']}   无变化 {event['unchanged']}"
+                                     f"   失败 {event['failed']}   移除 {event['removed']}")
+        if phase in {"parse", "encode", "write"}:
+            self.status.set(f"{title} · {Path(event['path']).name}")
+
+    def _update_elapsed(self):
+        if self.scan_started is not None:
+            seconds = int(time.monotonic() - self.scan_started)
+            self.elapsed.set(f"已用 {seconds // 60:02d}:{seconds % 60:02d}")
+
+    def _finish_clock(self):
+        self._update_elapsed()
+        self.scan_started = None
+        if self.pulsing:
+            self.progress_bar.stop()
+            self.progress_bar.configure(mode="determinate")
+            self.pulsing = False
 
     def _add_root(self):
         selected = filedialog.askdirectory(parent=self.root, title="选择用于学习的目录", mustexist=True)
@@ -336,6 +414,7 @@ class Desktop:
         if self.active == "scan":
             self.cancel.set()
             self.scan_pending = True
+            self.phase.set("正在暂停学习，随后处理提问")
             self.status.set("正在暂停扫描，随后处理问题…")
         self._dispatch()
 
@@ -354,25 +433,29 @@ class Desktop:
             work, question = "scan", None
             self.scan_pending = False
             self.status.set("正在检查文档更新…")
+            self.scan_started = time.monotonic()
+            self._learning_progress(dict(phase="discover", found=0, unchanged=0))
         else:
             self.ask_button.state(["!disabled"])
             return
         self.active = work
 
         def run_task():
-            last_progress = 0.0
-
             def progress(message):
-                nonlocal last_progress
-                now = time.monotonic()
-                if not cancel.is_set() and (work != "scan" or now - last_progress >= 0.3):
+                if not cancel.is_set() and work == "ask":
                     self.events.put(("progress", revision, str(message)))
-                    last_progress = now
+
+            def scan_progress(snapshot):
+                # Keep the newest measurement. Thousands of files must not queue
+                # thousands of widget updates behind a slow UI thread.
+                with self.progress_lock:
+                    self.latest_progress = (cancel, snapshot)
 
             try:
                 if work == "scan":
                     result = self.library.sync(roots, extensions, embed=self.models.embed,
-                                               progress=progress, cancelled=cancel.is_set)
+                                               progress=progress, cancelled=cancel.is_set,
+                                               on_progress=scan_progress)
                 else:
                     result = self._query(question, roots, extensions, cancel, progress)
                 self.events.put(("done", revision, result))
@@ -396,6 +479,12 @@ class Desktop:
         return self.models.answer(question, hits), hits
 
     def _poll(self):
+        with self.progress_lock:
+            latest, self.latest_progress = self.latest_progress, None
+        if self.active == "scan":
+            self._update_elapsed()
+            if latest and latest[0] is self.cancel and not self.cancel.is_set():
+                self._learning_progress(latest[1])
         while True:
             try:
                 event, revision, result = self.events.get_nowait()
@@ -407,6 +496,10 @@ class Desktop:
                     self.status.set(str(result).replace("\n", " ")[:130])
                 continue
             work, self.active = self.active, None
+            if work == "scan":
+                self._finish_clock()
+                if not current:
+                    self.phase.set("学习已暂停" if self.next_question else "正在切换学习范围")
             if current:
                 if event == "error":
                     label = "扫描失败" if work == "scan" else "提问失败"
@@ -414,6 +507,8 @@ class Desktop:
                     self._status_detail(label, f"{hint}\n\n{result}")
                     if work == "ask":
                         self._clear_evidence(f"{label}。{hint}\n\n{result}")
+                    else:
+                        self.phase.set("学习中断 · 点击「查看状态」")
                 elif work == "scan":
                     self._scan_complete(result)
                 else:
@@ -431,6 +526,7 @@ class Desktop:
             self._status_detail("读取索引失败", str(exc))
 
     def _scan_complete(self, result):
+        self._learning_progress({**result, "phase": "complete"})
         if "files" in result and "chunks" in result:
             self.stats.set(f"{result['files']} 份文档   ·   {result['chunks']} 个片段")
         else:
@@ -438,7 +534,8 @@ class Desktop:
         stamp = time.strftime("%H:%M")
         errors = result.get("errors") or []
         counts = (f"已学习 {result.get('indexed', 0)} 份，"
-                  f"无变化 {result.get('unchanged', 0)} 份，移除 {result.get('removed', 0)} 份。")
+                  f"无变化 {result.get('unchanged', 0)} 份，移除 {result.get('removed', 0)} 份。"
+                  f"\n新计算 {result.get('encoded', 0)} 个向量，复用 {result.get('reused', 0)} 个片段。")
         if errors:
             items = errors.items() if isinstance(errors, dict) else errors
             detail = "\n".join(map(str, items)) if isinstance(errors, (list, dict, tuple)) else str(errors)

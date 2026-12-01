@@ -1,6 +1,7 @@
 """Local-only llama.cpp inference and validation of citations."""
 
 import json
+import base64
 import os
 from pathlib import Path
 import re
@@ -114,7 +115,12 @@ class Models:
         self.encoder = LocalWorker(root, data_dir, "embed")
 
     def embed(self, texts):
-        return self.encoder.request(texts) if texts else []
+        if not texts:
+            return []
+        import numpy as np
+        reply = self.encoder.request(texts)
+        data = base64.b64decode(reply["f32"], validate=True)
+        return np.frombuffer(data, dtype="<f4").reshape(len(texts), reply["dimension"])
 
     def query_vector(self, question):
         return self.embed(["Instruct: Given a question, retrieve document passages that answer the query\nQuery: "

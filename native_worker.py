@@ -5,6 +5,7 @@ and these declarations together. stdout is reserved for replies to the GUI.
 """
 
 import ctypes as C
+import base64
 import hashlib
 import json
 import os
@@ -45,7 +46,8 @@ class ContextParams(C.Structure):
 
 
 class Batch(C.Structure):
-    _fields_ = fields(I, "n_tokens") + fields(P, "token embd pos n_seq_id seq_id logits")
+    _fields_ = [("n_tokens", I), ("token", TOKENS), ("embd", C.POINTER(F)), ("pos", TOKENS),
+                ("n_seq_id", TOKENS), ("seq_id", C.POINTER(TOKENS)), ("logits", C.POINTER(C.c_int8))]
 
 
 class SamplerParams(C.Structure):
@@ -86,6 +88,7 @@ class Engine:
             "model_n_embd_out": (I, P), "get_memory": (P, P), "memory_clear": (None, P, B),
             "tokenize": (I, P, S, I, TOKENS, I, B, B), "vocab_eos": (I, P),
             "batch_get_one": (Batch, TOKENS, I), "decode": (I, P, Batch),
+            "batch_init": (Batch, I, I, I), "batch_free": (None, Batch),
             "get_embeddings_seq": (C.POINTER(F), P, I), "vocab_is_eog": (B, P, I),
             "token_to_piece": (I, P, I, P, I, I, B), "sampler_sample": (I, P, P, I),
             "sampler_chain_default_params": (SamplerParams,), "sampler_chain_init": (P, SamplerParams),
@@ -107,6 +110,8 @@ class Engine:
         if role == "embed":
             context.embeddings = True
             context.pooling_type = 3  # LLAMA_POOLING_TYPE_LAST
+            context.n_seq_max = 12
+            context.kv_unified = True
         context.n_threads = context.n_threads_batch = min(8, os.cpu_count() or 1)
         self.ctx = lib.llama_init_from_model(self.model, context)
         if not self.ctx:
@@ -114,6 +119,7 @@ class Engine:
         self.vocab = lib.llama_model_get_vocab(self.model)
         self.dimension = lib.llama_model_n_embd_out(self.model)
         self.memory = lib.llama_get_memory(self.ctx)
+        self.embedding_batch = lib.llama_batch_init(2048, 0, 1) if role == "embed" else None
 
     def tokens(self, text, *, special):
         raw = text.encode()
@@ -130,21 +136,48 @@ class Engine:
             raise RuntimeError("本机模型解码失败，请检查可用显存或缩短提问。")
 
     def embed(self, texts):
-        vectors = []
+        raw = bytearray()
+        sequences = []
+        used = 0
+        eos = self.lib.llama_vocab_eos(self.vocab)
         for text in texts:
-            self.lib.llama_memory_clear(self.memory, False)
             tokens = self.tokens(text, special=False)
-            eos = self.lib.llama_vocab_eos(self.vocab)
             if not tokens or tokens[-1] != eos:
                 tokens.append(eos)
             if len(tokens) > 2048:
                 raise ValueError("查询超过 2048 个词元，请缩短问题。")
-            self.decode(tokens)
-            data = self.lib.llama_get_embeddings_seq(self.ctx, 0)
+            if used + len(tokens) > 2048 or len(sequences) == 12:
+                raw.extend(self._embed_batch(sequences))
+                sequences, used = [], 0
+            sequences.append(tokens)
+            used += len(tokens)
+        if sequences:
+            raw.extend(self._embed_batch(sequences))
+        return {"dimension": self.dimension, "f32": base64.b64encode(raw).decode("ascii")}
+
+    def _embed_batch(self, sequences):
+        # Each passage has its own positions and sequence ID, including its EOS.
+        self.lib.llama_memory_clear(self.memory, False)
+        batch = self.embedding_batch
+        cursor = 0
+        for seq, tokens in enumerate(sequences):
+            for position, token in enumerate(tokens):
+                batch.token[cursor] = token
+                batch.pos[cursor] = position
+                batch.n_seq_id[cursor] = 1
+                batch.seq_id[cursor][0] = seq
+                batch.logits[cursor] = 1
+                cursor += 1
+        batch.n_tokens = cursor
+        if self.lib.llama_decode(self.ctx, batch) != 0:
+            raise RuntimeError("批量生成文档向量失败。")
+        raw = bytearray()
+        for seq in range(len(sequences)):
+            data = self.lib.llama_get_embeddings_seq(self.ctx, seq)
             if not data:
                 raise RuntimeError("未产生文档向量。")
-            vectors.append(data[:self.dimension])
-        return vectors
+            raw.extend(C.string_at(data, self.dimension * C.sizeof(F)))
+        return raw
 
     def chat(self, messages):
         lib = self.lib
@@ -181,6 +214,8 @@ class Engine:
             lib.llama_sampler_free(chain)
 
     def close(self):
+        if self.embedding_batch is not None:
+            self.lib.llama_batch_free(self.embedding_batch)
         if self.ctx:
             self.lib.llama_free(self.ctx)
         if self.model:

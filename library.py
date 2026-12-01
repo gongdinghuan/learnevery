@@ -369,7 +369,7 @@ def _check_cancel(cancelled):
         raise _Cancelled()
 
 
-def _walk(roots, extensions, failed, errors, cancelled):
+def _walk(roots, extensions, failed, errors, cancelled, on_directory):
     visited = set()
     todo = []
     for root in roots:
@@ -393,6 +393,7 @@ def _walk(roots, extensions, failed, errors, cancelled):
         if key in visited:
             continue
         visited.add(key)
+        on_directory(folder)
         try:
             if _skip_entry(folder.lstat()) or _key(os.path.realpath(folder)) != key:
                 continue
@@ -469,11 +470,21 @@ class Library:
                 db.executemany("DELETE FROM files WHERE key=?", ((key,) for key in keys))
                 db.execute("UPDATE state SET revision=revision+1")
 
-    def sync(self, roots, extensions, embed, progress, cancelled):
+    def sync(self, roots, extensions, embed, progress, cancelled, *, on_progress=None):
         roots = list(dict.fromkeys(os.path.abspath(root) for root in roots if root))
         extensions = EXTENSIONS.intersection(ext.lower() for ext in extensions)
         root_keys = [_key(root) for root in roots]
-        report = dict(indexed=0, unchanged=0, removed=0, errors=[], cancelled=False)
+        report = dict(indexed=0, unchanged=0, failed=0, removed=0, encoded=0, reused=0,
+                      total=None, found=0, errors=[], cancelled=False)
+
+        def emit(phase, path="", parts_done=0, parts_total=None):
+            if on_progress is not None:
+                snapshot = {k: v for k, v in report.items() if k != "errors"}
+                snapshot.update(phase=phase, path=str(path), parts_done=parts_done, parts_total=parts_total,
+                                done=report["indexed"] + report["unchanged"] + report["failed"])
+                on_progress(snapshot)
+
+        emit("discover")
         with self._sync_lock, closing(self._connect()) as db:
             old = {key: (size, modified) for key, size, modified in
                    db.execute("SELECT key,size,modified FROM files")}
@@ -484,67 +495,100 @@ class Library:
                 del old[key]
             report["removed"] = len(dropped)
             db.execute("CREATE TEMP TABLE stage (location TEXT, text TEXT, terms TEXT, vector BLOB)")
+            db.execute("CREATE TEMP TABLE prior (text TEXT PRIMARY KEY, chunk_id INTEGER) WITHOUT ROWID")
             seen = set()
             failed = set()
+            changed = []
             try:
-                for path, info in _walk(roots, extensions, failed, report["errors"], cancelled):
+                directory_event = lambda folder: emit("discover", folder)
+                for path, info in _walk(roots, extensions, failed, report["errors"], cancelled, directory_event):
                     key = _key(path)
                     seen.add(key)
+                    report["found"] += 1
                     if old.get(key) == (info.st_size, info.st_mtime_ns):
                         report["unchanged"] += 1
-                        continue
+                    else:
+                        changed.append((path, key, info))
+                    if report["found"] % 128 == 0:
+                        emit("discover", path.parent)
+                report["total"] = report["found"]
+                for path, key, info in changed:
+                    _check_cancel(cancelled)
                     progress(f"正在学习 {path}")
                     try:
-                        self._index_file(db, path, key, info, embed, cancelled)
+                        encoded, reused = self._index_file(db, path, key, info, embed, cancelled, emit)
                         report["indexed"] += 1
+                        report["encoded"] += encoded
+                        report["reused"] += reused
                     except _Cancelled:
                         raise
                     except Exception as exc:
+                        report["failed"] += 1
                         message = f"{path}：{exc}"
                         if key in old:
                             message += "（保留上次成功索引的版本）"
                         report["errors"].append(message)
                         progress(message)
+                emit("reconcile")
                 missing = [key for key in old.keys() - seen
                            if not any(_within(key, blocked) for blocked in failed)]
                 self._remove(db, missing)
                 report["removed"] += len(missing)
             except _Cancelled:
                 report["cancelled"] = True
+        emit("paused" if report["cancelled"] else "complete")
         return {**report, **self.stats()}
 
     @staticmethod
-    def _index_file(db, path, key, info, embed, cancelled):
+    def _index_file(db, path, key, info, embed, cancelled, emit):
         parts = ((location, chunk) for location, text in _sections(path)
                  for chunk in _split(text.strip()))
         with db, closing(parts):
+            emit("parse", path)
             db.execute("DELETE FROM stage")
+            db.execute("DELETE FROM prior")
+            db.execute("INSERT OR IGNORE INTO prior SELECT text,c.id FROM chunks c JOIN files f "
+                       "ON f.id=c.file_id WHERE f.key=?", (key,))
             size = db.execute("SELECT length(vector)/4 FROM chunks LIMIT 1").fetchone()
             dimension = size[0] if size else None
             count = 0
             while True:
                 _check_cancel(cancelled)
-                batch = list(islice(parts, 12))
+                batch = list(islice(parts, 128))
                 if not batch:
                     break
-                texts = [text for _, text in batch]
-                vectors = np.asarray(embed(texts), dtype="<f4")
-                if (vectors.ndim != 2 or len(vectors) != len(batch) or not vectors.shape[1]
-                        or (dimension is not None and dimension != vectors.shape[1])
-                        or not np.isfinite(vectors).all()):
-                    raise ValueError("向量服务返回了无效的数据或维数不一致")
-                dimension = vectors.shape[1]
-                norms = np.linalg.norm(vectors, axis=1)
-                if (norms <= 0).any() or not np.isfinite(norms).all():
-                    raise ValueError("向量服务返回了无效的向量长度")
-                vectors = vectors / norms[:, None]
-                rows = [(loc, text, " ".join(_terms(text + " " + path.stem, index=True)), vec.tobytes())
-                        for (loc, text), vec in zip(batch, vectors)]
-                db.executemany("INSERT INTO stage VALUES (?,?,?,?)", rows)
-                count += len(rows)
+                db.executemany("INSERT INTO stage(location,text) VALUES (?,?)", batch)
+                count += len(batch)
+                emit("parse", path, count)
             if not count:
                 raise ValueError("无可提取文字（空文档或扫描图片）")
+            encoded = done = 0
+            while done < count:
+                _check_cancel(cancelled)
+                emit("encode", path, done, count)
+                batch = db.execute("SELECT s.rowid,s.text,c.vector FROM stage s "
+                                   "LEFT JOIN prior p ON p.text=s.text LEFT JOIN chunks c ON c.id=p.chunk_id "
+                                   "WHERE s.rowid>? ORDER BY s.rowid LIMIT 12", (done,)).fetchall()
+                texts = list(dict.fromkeys(text for _, text, blob in batch if blob is None))
+                fresh = {}
+                if texts:
+                    vectors = np.asarray(embed(texts), dtype="<f4")
+                    if (vectors.ndim != 2 or len(vectors) != len(texts) or not vectors.shape[1]
+                        or (dimension is not None and dimension != vectors.shape[1])
+                        or not np.isfinite(vectors).all()):
+                        raise ValueError("向量服务返回了无效的数据或维数不一致")
+                    dimension = vectors.shape[1]
+                    norms = np.linalg.norm(vectors, axis=1)
+                    if (norms <= 0).any() or not np.isfinite(norms).all():
+                        raise ValueError("向量服务返回了无效的向量长度")
+                    fresh = {text: vec.tobytes() for text, vec in zip(texts, vectors / norms[:, None])}
+                    encoded += len(texts)
+                rows = [(" ".join(_terms(text + " " + path.stem, index=True)),
+                         blob if blob is not None else fresh[text], rowid) for rowid, text, blob in batch]
+                db.executemany("UPDATE stage SET terms=?,vector=? WHERE rowid=?", rows)
+                done += len(batch)
             _check_cancel(cancelled)
+            emit("write", path, count, count)
             final = path.lstat()
             if (_skip_entry(final) or _key(os.path.realpath(path)) != key
                     or (final.st_mtime_ns, final.st_size) != (info.st_mtime_ns, info.st_size)):
@@ -558,6 +602,7 @@ class Library:
                        (base, file_id))
             db.execute("INSERT INTO keywords(rowid,terms) SELECT ?+rowid,terms FROM stage", (base,))
             db.execute("UPDATE state SET revision=revision+1")
+        return encoded, count - encoded
 
     def _vectors(self, db):
         revision = db.execute("SELECT revision FROM state").fetchone()[0]

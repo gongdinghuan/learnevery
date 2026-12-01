@@ -1,0 +1,57 @@
+{
+  "hardware": "NVIDIA GeForce RTX 5060 8 GB",
+  "fixture": "12 份合成 CSV，每份 40 行资产记录加表头，共 492 个片段。每次首次学习从空库、未启动的模型进程开始。第二次只修改一条记录。第三次没有改动。",
+  "unit": "seconds",
+  "before": {
+    "files": 12,
+    "chunks": 492,
+    "runs": [
+      {
+        "first": 4.0242,
+        "changed": 0.2782,
+        "unchanged": 0.0057
+      },
+      {
+        "first": 3.9488,
+        "changed": 0.2677,
+        "unchanged": 0.0058
+      },
+      {
+        "first": 3.9642,
+        "changed": 0.2697,
+        "unchanged": 0.0058
+      }
+    ],
+    "median_seconds": {
+      "first": 3.9642,
+      "changed": 0.2697,
+      "unchanged": 0.0058
+    }
+  },
+  "after": {
+    "files": 12,
+    "chunks": 492,
+    "runs": [
+      {
+        "first": 1.739,
+        "changed": 0.0336,
+        "unchanged": 0.0076
+      },
+      {
+        "first": 1.7795,
+        "changed": 0.0276,
+        "unchanged": 0.0063
+      },
+      {
+        "first": 1.7662,
+        "changed": 0.0279,
+        "unchanged": 0.0079
+      }
+    ],
+    "median_seconds": {
+      "first": 1.7662,
+      "changed": 0.0279,
+      "unchanged": 0.0076
+    }
+  }
+}

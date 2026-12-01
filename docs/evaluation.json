@@ -2,7 +2,7 @@
   "fixture": "中文合成冒烟样例，仅用于回归检查",
   "file_count": 6,
   "chunks": 8,
-  "index_seconds": 0.975,
+  "index_seconds": 0.943,
   "passed": 7,
   "questions": [
     {
@@ -13,12 +13,12 @@
         "差旅细则.md",
         "会务制度.txt",
         "休假规定.txt",
-        "仓库清单.csv",
-        "研发纪要.md"
+        "研发纪要.md",
+        "仓库清单.csv"
       ],
       "answer": "每个人一晚最多能报480元[1]",
       "passed": true,
-      "seconds": 3.479
+      "seconds": 3.568
     },
     {
       "question": "AC-771 这台设备归谁管？",
@@ -33,7 +33,7 @@
       ],
       "answer": "AC-771 这台设备归林青管[1]",
       "passed": true,
-      "seconds": 1.994
+      "seconds": 2.069
     },
     {
       "question": "远帆项目在哪儿试运行？",
@@ -48,7 +48,7 @@
       ],
       "answer": "远帆项目在梧桐园区试运行[1]",
       "passed": true,
-      "seconds": 1.638
+      "seconds": 1.602
     },
     {
       "question": "订内部培训的场地需要提前多久？",
@@ -63,7 +63,7 @@
       ],
       "answer": "需要提前五天预约场地[1]",
       "passed": true,
-      "seconds": 1.129
+      "seconds": 1.172
     },
     {
       "question": "合同电子版要存多久？",
@@ -78,7 +78,7 @@
       ],
       "answer": "合同电子版要保存八年。[1]",
       "passed": true,
-      "seconds": 1.464
+      "seconds": 1.511
     },
     {
       "question": "公司给员工的餐补每天多少元？",
@@ -93,7 +93,7 @@
       ],
       "answer": "当前资料中没有足够的原文证据回答这个问题。",
       "passed": true,
-      "seconds": 0.25
+      "seconds": 0.221
     },
     {
       "question": "AC-771 的购买价格是多少？",
@@ -108,7 +108,7 @@
       ],
       "answer": "当前资料中没有足够的原文证据回答这个问题。",
       "passed": true,
-      "seconds": 0.22
+      "seconds": 0.216
     }
   ]
 }

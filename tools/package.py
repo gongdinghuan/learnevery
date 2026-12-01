@@ -61,6 +61,9 @@ def main():
         if damaged:
             sys.exit(f"压缩包校验失败：{damaged}")
     pending.replace(output)
+    with output.open("rb") as stream:
+        digest = hashlib.file_digest(stream, "sha256").hexdigest()
+    output.with_suffix(".zip.sha256").write_text(f"{digest}  {output.name}\n", encoding="ascii")
     print(output, output.stat().st_size)
 
 

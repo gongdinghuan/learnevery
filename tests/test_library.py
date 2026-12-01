@@ -83,6 +83,28 @@ class LibraryTests(unittest.TestCase):
         self.assertTrue(report["errors"])
         self.assertEqual(self.lib.search("班次", [1, 0], 1)[0]["text"], "普通轮渡")
 
+    def test_progress_counts_failures_and_reuses_only_unmodified_passages(self):
+        events = []
+        rows = self.docs / "清单.csv"
+        rows.write_text("项目,金额\n茶,10\n水,15\n布,30", encoding="utf8")
+        self.sync(extensions=[".csv"])
+        rows.write_text("项目,金额\n茶,10\n水,25\n布,30", encoding="utf8")
+        (self.docs / "异常.txt").write_bytes(b"\0\0")
+        seen = []
+        def record(texts):
+            seen.extend(texts)
+            return vectors(texts)
+        report = self.lib.sync([str(self.docs)], [".csv", ".txt"], record, lambda _: None,
+                               lambda: False, on_progress=events.append)
+        self.assertEqual(len(seen), 1)
+        self.assertIn("25", seen[0])
+        self.assertEqual((report["total"], report["indexed"], report["failed"], report["reused"]), (2, 1, 1, 3))
+        self.assertIsNone(events[0]["total"])
+        self.assertEqual(events[-1]["done"], 2)
+        self.assertEqual(events[-1]["phase"], "complete")
+        self.assertTrue(any(e["path"] == str(rows) and e["parts_total"] == 4 for e in events))
+        self.assertIn("25", self.lib.search("25", [], 1)[0]["text"])
+
     def test_detects_network_roots_without_opening_them(self):
         import os
         if os.name != "nt":
