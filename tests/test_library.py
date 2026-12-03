@@ -153,6 +153,100 @@ class LibraryTests(unittest.TestCase):
         self.assertEqual(hit["path"], str((self.docs / "说明.txt").resolve()))
         self.assertNotIn("~", hit["path"])
 
+    def test_progress_carries_live_document_and_chunk_counts(self):
+        events = []
+        first = self.docs / "a.md"
+        first.write_text("轮渡票价十九元\n\n码头在东侧", encoding="utf-8")   # 2 chunks
+        second = self.docs / "b.md"
+        second.write_text("茶会在春日", encoding="utf-8")                   # 1 chunk
+        def run():
+            events.clear()
+            return self.lib.sync([str(self.docs)], [".md"], vectors, lambda _: None, lambda: False,
+                                 on_progress=events.append)
+        report = run()
+        per_file = [(e["files"], e["chunks"]) for e in events if e["phase"] == "parse" and e["path"] == str(first.resolve())]
+        self.assertIn((1, 2), per_file)                 # header counts move as each file commits
+        self.assertEqual((events[-1]["files"], events[-1]["chunks"]), (2, 3))
+        self.assertEqual((report["files"], report["chunks"]), (2, 3))
+        second.write_text("茶会在春日\n\n秋日在西湖", encoding="utf-8")     # re-indexed: files unchanged, chunks grow
+        self.assertEqual((run()["files"], run()["chunks"]), (2, 4))
+        first.unlink()
+        events.clear()
+        report = self.lib.sync([str(self.docs)], [".md"], vectors, lambda _: None, lambda: False, on_progress=events.append)
+        self.assertEqual((report["removed"], report["files"], report["chunks"]), (1, 1, 2))
+
+    @unittest.skipUnless(__import__("vector_index").faiss is not None, "faiss is not installed")
+    def test_approximate_index_matches_exact_search_and_tracks_changes(self):
+        import numpy as np
+        import sqlite3
+        import vector_index
+        from contextlib import closing
+        from unittest.mock import patch
+        vectors = {}
+
+        def distinct(texts):  # one fixed random vector per text, two dimensions per text
+            for text in texts:
+                vectors[text] = np.random.default_rng(len(text) * 7919 + sum(map(ord, text)) % 101).normal(size=8)
+            return [list(vectors[text]) for text in texts]
+
+        def results(queries, limit=3):
+            return {q: [hit["text"] for hit in self.lib.search(q, list(vectors[q]), limit)] for q in queries}
+
+        with patch.object(vector_index, "MIN_ROWS", 20):
+            for i in range(25):
+                (self.docs / f"文档{i}.md").write_text(f"第{i}份记录", encoding="utf-8")
+            self.sync(embed=distinct)
+            queries = [f"第{i}份记录" for i in range(0, 25, 5)]
+            expected = results(queries)
+            self.assertTrue(all(hits and hits[0] == q for q, hits in expected.items()))
+            self.assertEqual(self.lib.index_status(), "exact")
+            self.addCleanup(self.lib.close)
+            done = []
+            self.assertTrue(self.lib.build_index(on_done=done.append))
+            self.lib._build_thread.join(60)
+            self.assertEqual(done, [None])
+            self.assertEqual(self.lib.index_status(), "ann")
+            self.assertEqual(results(queries), expected)       # approximate == exact on this corpus
+            self.assertIsNone(self.lib._cache)                   # the exact matrix was released
+            # Dense-only probe: a query with no lexical overlap must rank by cosine, top hit first.
+            # (8-bit quantization: the cosine of an identical vector is ≈ 0.999, not exactly 1.)
+            for text in ("第3份记录", "第17份记录"):
+                hits = self.lib.search("qqqq", list(vectors[text]), 3)
+                self.assertEqual(hits[0]["text"], text)
+                self.assertGreater(hits[0]["cosine"], 0.99)
+                self.assertEqual([round(h["cosine"], 5) for h in hits], sorted((round(h["cosine"], 5) for h in hits), reverse=True))
+            # Modify one document, delete one, add one: tombstones + overlay, no rebuild.
+            (self.docs / "文档5.md").write_text("第5份记录已修订", encoding="utf-8")
+            (self.docs / "文档10.md").unlink()
+            (self.docs / "新增.md").write_text("新增的记录", encoding="utf-8")
+            self.sync(embed=distinct)
+            with closing(sqlite3.connect(self.db)) as raw:
+                overlay = [row[0] for row in raw.execute(
+                    "SELECT id FROM chunks WHERE text IN (?,?)", ("第5份记录已修订", "新增的记录"))]
+            self.assertEqual(sorted(self.lib._ann.overlay_ids.tolist()), sorted(overlay))
+            self.assertEqual(len(self.lib._ann.dead), 2)
+            self.assertNotIn("第10份记录", [hit["text"] for hit in self.lib.search("第10份记录", list(vectors["第10份记录"]), 5)])
+            self.assertEqual(results(["第5份记录已修订", "新增的记录"])["新增的记录"][0], "新增的记录")
+            self.assertTrue(self.lib._ann.needs_rebuild())     # 3 stale rows of 25 exceeds 5 %
+            # Reopen: tombstones and overlay are derived from SQLite, not from any log.
+            self.lib.close()
+            self.lib = Library(self.db)
+            self.addCleanup(self.lib.close)
+            self.assertEqual(self.lib.index_status(), "ann")
+            self.assertEqual(len(self.lib._ann.dead), 2)
+            self.assertEqual(len(self.lib._ann.overlay_ids), 2)
+            self.assertNotIn("第10份记录", [hit["text"] for hit in self.lib.search("第10份记录", list(vectors["第10份记录"]), 5)])
+            # A rebuild absorbs the changes and installs a new generation while the old one is mapped.
+            done.clear()
+            self.assertTrue(self.lib.build_index(on_done=done.append))
+            self.lib._build_thread.join(60)
+            self.assertEqual(done, [None])
+            self.assertEqual((len(self.lib._ann.dead), len(self.lib._ann.overlay_ids)), (0, 0))
+            self.assertEqual(self.lib._ann.generation, 1)
+            self.assertTrue(self.lib._ann.base_path.exists())
+            self.assertEqual(len(list(self.lib.index_folder.glob("base-*.faiss"))), 1)
+            self.assertEqual(results(queries + ["第5份记录已修订", "新增的记录"])["新增的记录"][0], "新增的记录")
+
     def test_short_text_files_are_read_once_and_large_ones_stream(self):
         from unittest.mock import patch
         import library

@@ -12,3 +12,5 @@
 两份 Qwen 模型均附 Apache License 2.0。llama.cpp 使用 MIT 许可。程序通过该构建的 C 接口加载原生库，其结构体定义对应提交 ba16f3f8c。程序目录中的 CUDA、cuBLAS 组件由 NVIDIA 发布。相关许可附在 licenses 目录，OpenMP 许可随 DLL 分发。
 
 Python 3.12.13 Windows x64 可携带运行时含 Tcl/Tk。Python 许可在 runtime/python/LICENSE.txt。NumPy 2.3.5（含 OpenBLAS）及 pypdf 6.21.4 的许可保存在各自的 dist-info 目录。
+
+向量检索索引使用 faiss-cpu 1.16.0（Meta Platforms, Inc.，MIT 许可；Windows x64 轮子来自 PyPI），其运行依赖 packaging 26.4（Apache-2.0 / BSD-2-Clause 双许可）。两者的许可见 runtime/python/Lib/site-packages 下各自的 dist-info 目录。faiss 只处理内存中的向量，不读取文档内容，也不访问网络。

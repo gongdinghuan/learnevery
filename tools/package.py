@@ -11,8 +11,8 @@ ROOT = Path(__file__).resolve().parents[1]
 REQUIRED = (
     "runtime/python/python.exe", "runtime/python/pythonw.exe",
     "runtime/llama/llama.dll", "runtime/llama/ggml-cuda.dll", "models/chat.gguf", "models/embed.gguf",
-    "Start.cmd", "app.py", "inference.py", "native_worker.py", "library.py", "desktop.py", "README.md",
-    "THIRD-PARTY-NOTICES.md",
+    "Start.cmd", "app.py", "inference.py", "native_worker.py", "library.py", "vector_index.py", "agent.py",
+    "desktop.py", "README.md", "THIRD-PARTY-NOTICES.md",
 )
 
 
@@ -27,8 +27,9 @@ def main():
             if hashlib.file_digest(data, "sha256").hexdigest() != expected:
                 sys.exit(f"{name} 模型 SHA-256 校验失败")
     subprocess.run([str(ROOT / REQUIRED[0]), "-E", "-s", "-c",
-                    "import numpy,pypdf,tkinter,sqlite3; "
-                    "sqlite3.connect(':memory:').execute('create virtual table t using fts5(x)')"],
+                    "import numpy,pypdf,tkinter,sqlite3,faiss,packaging; "
+                    "sqlite3.connect(':memory:').execute('create virtual table t using fts5(x)'); "
+                    "i = faiss.IndexHNSWFlat(8, 4); i.add(numpy.zeros((3, 8), dtype='float32')); i.search(numpy.zeros((1, 8), dtype='float32'), 2)"],
                    check=True)
     output = ROOT / "dist" / "LearnEvery-Windows-x64.zip"
     output.parent.mkdir(exist_ok=True)
@@ -47,7 +48,7 @@ def main():
     # The portable interpreter may also contain development tools or unrelated packages.
     sites = ROOT / "runtime" / "python" / "Lib" / "site-packages"
     files = {path for path in files if not path.is_relative_to(sites)
-             or path.relative_to(sites).parts[0].startswith(("numpy", "pypdf"))}
+             or path.relative_to(sites).parts[0].startswith(("numpy", "pypdf", "faiss", "packaging"))}
     for notice in ROOT.glob("*NOTICE*"):
         files.add(notice)
     for path in (ROOT / "docs").glob("evaluation*.json"):

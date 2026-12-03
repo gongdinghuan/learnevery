@@ -21,6 +21,8 @@ from zipfile import ZipFile
 import numpy as np
 from pypdf import PdfReader
 
+import vector_index as ann
+
 
 EXTENSIONS = frozenset({".pdf", ".docx", ".xlsx", ".pptx", ".md", ".txt", ".csv"})
 CHUNK_SIZE = 480
@@ -476,6 +478,7 @@ BEGIN
 END;
 CREATE TABLE IF NOT EXISTS state (id INTEGER PRIMARY KEY, revision INTEGER NOT NULL);
 INSERT OR IGNORE INTO state VALUES (1, 0);
+CREATE TABLE IF NOT EXISTS ann_dead (chunk_id INTEGER PRIMARY KEY);
 """
 
 
@@ -488,10 +491,84 @@ class Library:
         self._sync_lock = threading.Lock()
         self._changes = []      # (revision before, revision after, removed ids, added ids)
         self._revision = 0
+        self._ann = None        # approximate index over large corpora; None -> exact scan
+        self._count, self._count_revision = 0, None
+        self._building = threading.Event()
+        self._stop_build = threading.Event()
+        self._build_thread = None
         with closing(self._connect()) as db:
             db.execute("PRAGMA journal_mode=WAL")
             db.executescript(SCHEMA)
             self._revision = db.execute("SELECT revision FROM state").fetchone()[0]
+            self._open_index(db)
+
+    @property
+    def index_folder(self):
+        return self.path.with_name(self.path.name + ".ann")
+
+    def _open_index(self, db):
+        """Attach a persisted base index; everything else is derived from SQLite."""
+        size = db.execute("SELECT length(vector)/4 FROM chunks LIMIT 1").fetchone()
+        if size:
+            base = ann.AnnIndex.open(self.index_folder, size[0])
+            if base is not None:
+                base.verify(db)   # cheap: only falls back to a full scan when the counts differ
+                self._ann = base
+
+    def index_status(self):
+        """'ann' (base index in use), 'building', or 'exact' (exact scan)."""
+        if self._building.is_set():
+            return "building"
+        return "ann" if self._ann is not None else "exact"
+
+    def close(self):
+        """Stop a background index build and release the index files; committed data stays valid."""
+        self._stop_build.set()
+        if self._ann is not None:
+            with self._cache_lock:
+                if self._ann is not None:
+                    self._ann.close()
+                    self._ann = None
+
+    def build_index(self, on_progress=None, on_done=None):
+        """Start a background build of the base index when the corpus is large enough.
+
+        Returns True if a build was started. Queries keep working while it runs;
+        on_done receives None or the error message when the build ends.
+        """
+        if ann.faiss is None or self._building.is_set():
+            return False
+        if self._ann is not None and not self._ann.needs_rebuild():
+            return False
+        with closing(self._connect()) as db:
+            row = db.execute("SELECT count(*), max(length(vector))/4 FROM chunks").fetchone()
+        if not row or row[0] < ann.MIN_ROWS or not row[1]:
+            return False
+        self._building.set()
+        self._stop_build.clear()
+        self._build_thread = threading.Thread(target=self._build, args=(row[1], on_progress, on_done),
+                                               name="LearnEvery-index", daemon=True)
+        self._build_thread.start()
+        return True
+
+    def _build(self, dimension, on_progress, on_done):
+        error = None
+        try:
+            with closing(self._connect()) as db:
+                fresh = ann.AnnIndex.build(self.index_folder, db, dimension, on_progress,
+                                           cancelled=self._stop_build.is_set)
+            if fresh is not None:
+                with closing(self._connect()) as db, self._cache_lock:
+                    fresh.reconcile(db)
+                    self._ann, self._cache = fresh, None   # release the exact matrix
+                    self._changes.clear()
+                    self._revision = db.execute("SELECT revision FROM state").fetchone()[0]
+        except Exception as exc:
+            error = str(exc) or type(exc).__name__
+        finally:
+            self._building.clear()
+            if on_done is not None:
+                on_done(error)
 
     def _connect(self):
         db = sqlite3.connect(self.path, timeout=30)
@@ -523,6 +600,11 @@ class Library:
                     + ",".join("?" * len(part)) + ")", part)]
             db.executemany("DELETE FROM files WHERE key=?", ((key,) for key in keys))
             db.execute("UPDATE state SET revision=revision+1")
+            if removed:
+                # Remember the tombstones so an approximate index can exclude them
+                # without rescanning the whole chunk table on the next start.
+                db.executemany("INSERT OR IGNORE INTO ann_dead(chunk_id) VALUES (?)",
+                               ((chunk_id,) for chunk_id in removed))
         return removed
 
     def _record(self, db, removed, added):
@@ -531,12 +613,15 @@ class Library:
         if revision != self._revision:
             self._changes.append((self._revision, revision, removed, added))
             self._revision = revision
+        if self._ann is not None and (removed or added):
+            with self._cache_lock:
+                self._ann.change(db, removed, added)
 
     def sync(self, roots, extensions, embed, progress, cancelled, *, on_progress=None):
         roots = list(dict.fromkeys(os.path.abspath(root) for root in roots if root))
         extensions = EXTENSIONS.intersection(ext.lower() for ext in extensions)
         report = dict(indexed=0, unchanged=0, failed=0, removed=0, encoded=0, reused=0,
-                      total=None, found=0, errors=[], cancelled=False)
+                      total=None, found=0, files=0, chunks=0, errors=[], cancelled=False)
         failed = set()
         roots = list(dict.fromkeys(_prepare_roots(roots, failed, report["errors"])))
         root_keys = [_key(root) for root in roots]
@@ -552,12 +637,20 @@ class Library:
         with self._sync_lock, closing(self._connect()) as db:
             old = {key: (size, modified) for key, size, modified in
                    db.execute("SELECT key,size,modified FROM files")}
+            # Live document and chunk counts, maintained as changes commit so the
+            # interface shows them while a long first import is still running.
+            report["files"], report["chunks"] = db.execute(
+                "SELECT (SELECT count(*) FROM files), (SELECT count(*) FROM chunks)").fetchone()
             dropped = [key for key in old if os.path.splitext(key)[1].lower() not in extensions
                        or not any(_within(key, root) for root in root_keys)]
-            self._record(db, self._remove(db, dropped), [])
+            gone = self._remove(db, dropped)
+            self._record(db, gone, [])
             for key in dropped:
                 del old[key]
             report["removed"] = len(dropped)
+            report["files"] -= len(dropped)
+            report["chunks"] -= len(gone)
+            emit("discover")
             db.execute("CREATE TEMP TABLE stage (location TEXT, text TEXT, terms TEXT, vector BLOB)")
             db.execute("CREATE TEMP TABLE prior (text TEXT PRIMARY KEY, chunk_id INTEGER) WITHOUT ROWID")
             seen = set()
@@ -572,17 +665,20 @@ class Library:
                         report["unchanged"] += 1
                     else:
                         changed.append((path, key, info))
-                    if report["found"] % 128 == 0:
+                    if report["found"] % 32 == 0:
                         emit("discover", path.parent)
                 report["total"] = report["found"]
                 for path, key, info in changed:
                     _check_cancel(cancelled)
                     progress(f"正在学习 {path}")
                     try:
-                        encoded, reused = self._index_file(db, path, key, info, embed, cancelled, emit)
+                        encoded, reused, replaced, chunks = self._index_file(db, path, key, info, embed, cancelled, emit)
                         report["indexed"] += 1
                         report["encoded"] += encoded
                         report["reused"] += reused
+                        report["files"] += key not in old
+                        report["chunks"] += chunks - replaced
+                        emit("parse", path, chunks)
                     except _Cancelled:
                         raise
                     except Exception as exc:
@@ -592,11 +688,15 @@ class Library:
                             message += "（保留上次成功索引的版本）"
                         report["errors"].append(message)
                         progress(message)
+                        emit("parse", path)
                 emit("reconcile")
                 missing = [key for key in old.keys() - seen
                            if not any(_within(key, blocked) for blocked in failed)]
-                self._record(db, self._remove(db, missing), [])
+                gone = self._remove(db, missing)
+                self._record(db, gone, [])
                 report["removed"] += len(missing)
+                report["files"] -= len(missing)
+                report["chunks"] -= len(gone)
             except _Cancelled:
                 report["cancelled"] = True
         emit("paused" if report["cancelled"] else "complete")
@@ -658,6 +758,9 @@ class Library:
             removed = [chunk_id for chunk_id, in db.execute(
                 "SELECT c.id FROM chunks c JOIN files f ON c.file_id=f.id WHERE f.key=?", (key,))]
             db.execute("DELETE FROM files WHERE key=?", (key,))
+            if removed:
+                db.executemany("INSERT OR IGNORE INTO ann_dead(chunk_id) VALUES (?)",
+                               ((chunk_id,) for chunk_id in removed))
             file_id = db.execute("INSERT INTO files(key,path,size,modified) VALUES (?,?,?,?)",
                                  (key, str(path), info.st_size, info.st_mtime_ns)).lastrowid
             # Allocate identical integer IDs for the content and FTS tables.
@@ -667,7 +770,7 @@ class Library:
             db.execute("INSERT INTO keywords(rowid,terms) SELECT ?+rowid,terms FROM stage", (base,))
             db.execute("UPDATE state SET revision=revision+1")
         self._record(db, removed, list(range(base + 1, base + count + 1)))
-        return encoded, count - encoded
+        return encoded, count - encoded, len(removed), count
 
     def _vectors(self, db):
         """Chunk ids and their unit vectors as a shared float32 matrix.
@@ -761,6 +864,43 @@ class Library:
                 high = min(low + 8192, block_end)
                 matrix[low - shifted:high - shifted] = matrix[low:high]
 
+    def _dense(self, db, query, k):
+        """Up to k (chunk id, cosine) pairs, best first, from the index in use."""
+        norm = np.linalg.norm(query)
+        if not np.isfinite(norm) or norm <= 0:
+            raise ValueError("查询向量与索引不兼容")
+        query = query / norm
+        if self._ann is not None:
+            if query.shape != (self._ann.dimension,):
+                raise ValueError("查询向量与索引不兼容")
+            return self._ann.search(query, k)
+        ids, matrix = self._vectors(db)
+        if not len(ids):
+            return []
+        if query.shape != (matrix.shape[1],):
+            raise ValueError("查询向量与索引不兼容")
+        similarity = np.einsum("ij,j->i", matrix, query)
+        count = min(len(ids), k)
+        best = np.argpartition(-similarity, count - 1)[:count]
+        best = best[np.lexsort((ids[best], -similarity[best]))]
+        return [(int(ids[idx]), float(similarity[idx])) for idx in best if similarity[idx] > 0]
+
+    def _distinctive(self, db, terms, revision):
+        """Drop very common terms: bm25() must score every row an OR query matches,
+        and a handful of frequent bigrams dominate that cost while adding noise."""
+        if len(terms) <= 4:
+            return terms
+        if self._count_revision != revision:
+            self._count, self._count_revision = db.execute("SELECT count(*) FROM chunks").fetchone()[0], revision
+        if self._count < 10_000:
+            return terms
+        frequency = {term: db.execute("SELECT count(*) FROM keywords WHERE keywords MATCH ?",
+                                      (f'"{term}"',)).fetchone()[0] for term in terms}
+        rare = [term for term in terms if frequency[term] <= 0.02 * self._count]
+        if len(rare) < 4:
+            rare = sorted(terms, key=frequency.get)[:4]
+        return rare
+
     def search(self, question, vector, limit=6):
         if limit <= 0 or not question.strip():
             return []
@@ -772,6 +912,8 @@ class Library:
             db.execute("BEGIN")  # Both retrieval paths must see the same revision.
             terms = list(dict.fromkeys(_terms(question)))[:96]
             if terms:
+                terms = self._distinctive(db, terms, db.execute("SELECT revision FROM state").fetchone()[0])
+            if terms:
                 query = " OR ".join(f'"{term}"' for term in terms)
                 sparse = db.execute("SELECT rowid FROM keywords WHERE keywords MATCH ? "
                                     "ORDER BY bm25(keywords),rowid LIMIT ?", (query, candidates))
@@ -780,18 +922,8 @@ class Library:
                     ranks[chunk_id] += 0.50 * 10 / (10 + rank)
             q = np.asarray(vector, dtype=np.float32)
             if q.size:
-                dense = []
                 with self._cache_lock:
-                    ids, matrix = self._vectors(db)
-                    if len(ids):
-                        norm = np.linalg.norm(q)
-                        if q.shape != (matrix.shape[1],) or not np.isfinite(norm) or norm <= 0:
-                            raise ValueError("查询向量与索引不兼容")
-                        similarity = np.einsum("ij,j->i", matrix, q / norm)
-                        count = min(len(ids), candidates)
-                        best = np.argpartition(-similarity, count - 1)[:count]
-                        best = best[np.lexsort((ids[best], -similarity[best]))]
-                        dense = [(int(ids[idx]), float(similarity[idx])) for idx in best]
+                    dense = self._dense(db, q, candidates)
                 for rank, (chunk_id, score) in enumerate(dense):
                     if score <= 0:
                         break
@@ -804,4 +936,7 @@ class Library:
                     "WHERE c.id=?", (chunk_id,)).fetchone()
                 hits.append(dict(path=path, location=loc, text=text, score=ranks[chunk_id],
                                  cosine=cosine.get(chunk_id, 0.0), keyword=chunk_id in lexical))
+            best_cosine = max((hit["cosine"] for hit in hits), default=0.0)
+            for hit in hits:
+                hit["best_cosine"] = best_cosine
             return hits

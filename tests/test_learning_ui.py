@@ -54,11 +54,14 @@ class LearningPanelTests(unittest.TestCase):
                 self.assertEqual(ui.current_file.get(), str(source.resolve()))
                 self.assertEqual(int(ui.progress_bar["value"]), 48)
                 self.assertIn("0/1", ui.progress_counts.get())
+                self.assertIn("已处理 0/1 份", ui.status.get())   # status bar carries the counts too
+                self.assertTrue(ui.stats.get().startswith("0 份文档"))   # live: not committed yet
             finally:
                 release.set()
                 self.pump(root, lambda: ui.active is None)
             self.assertIn("1/1", ui.progress_counts.get())
             self.assertEqual(ui.phase.get(), "本次学习完成")
+            self.assertTrue(ui.stats.get().startswith("1 份文档   ·   25 个片段"))   # updated when the file committed
             ui.rescan()
             self.pump(root, lambda: ui.active is None)
             self.assertIn("无变化 1", ui.progress_counts.get())

@@ -12,6 +12,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from inference import Models, NO_EVIDENCE
 from library import Library
+from agent import AgenticRAG
 
 
 DOCUMENTS = {
@@ -36,6 +37,8 @@ CASES = [
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--output", type=Path)
+    parser.add_argument("--agent", action="store_true",
+                        help="run the questions through the agentic retrieval graph")
     args = parser.parse_args()
     def local_only(event, arguments):
         if event in {"socket.connect", "socket.bind", "socket.getaddrinfo"}:
@@ -59,8 +62,16 @@ def main():
                 raise RuntimeError(f"索引未完整构建：{sync}")
             for question, expected_file, expected_text in CASES:
                 start = time.perf_counter()
-                hits = library.search(question, models.query_vector(question), limit=5)
-                answer = models.answer(question, hits)
+                if args.agent:
+                    result = AgenticRAG(library, models).run(question)
+                    hits = result.hits[:5]
+                    answer = result.answer
+                    trail = result.summary()
+                    rounds = result.rounds
+                else:
+                    hits = library.search(question, models.query_vector(question), limit=5)
+                    answer = models.answer(question, hits)
+                    trail, rounds = "", 0
                 names = [Path(hit["path"]).name for hit in hits]
                 relevant = expected_file in names
                 cited = [int(x) for x in re.findall(r"\[(\d+)\]", answer)]
@@ -69,13 +80,14 @@ def main():
                            else (expected_file is None and answer == NO_EVIDENCE))
                 results.append({"question": question, "expected_file": expected_file,
                                 "expected_text": expected_text, "ranked_files": names,
-                                "answer": answer, "passed": correct,
+                                "answer": answer, "passed": correct, "rounds": rounds,
+                                "trail": trail,
                                 "seconds": round(time.perf_counter() - start, 3)})
                 print(question, answer, flush=True)
         finally:
             models.close()
-        report = {"fixture": "中文合成冒烟样例，仅用于回归检查", "file_count": sync["files"],
-                  "chunks": sync["chunks"], "index_seconds": round(elapsed, 3),
+        report = {"fixture": "中文合成冒烟样例，仅用于回归检查", "mode": "agent" if args.agent else "direct",
+                  "file_count": sync["files"], "chunks": sync["chunks"], "index_seconds": round(elapsed, 3),
                   "passed": sum(row["passed"] for row in results), "questions": results}
         if args.output:
             args.output.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")

@@ -11,6 +11,8 @@ from pathlib import Path
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
+from agent import AgenticRAG
+
 
 FORMATS = (".pdf", ".docx", ".xlsx", ".pptx", ".md", ".txt", ".csv")
 INTERVAL_MS = 5 * 60 * 1000
@@ -127,8 +129,10 @@ class Desktop:
         self.scan_started = None
         self.answer_started = None
         self.eta_seconds = None
+        self.index_size = 0
         self.aborted = None
         self.ticks = 0
+        self.last_progress = ""
         self.stopping = threading.Event()
         self.cancel = threading.Event()
         self.revision = 0
@@ -151,11 +155,24 @@ class Desktop:
             self.tabs.select(self.learn)
         self.status.set("请选择学习目录，然后保存。" if not self.roots else "正在准备知识库…")
         self._refresh_stats()
+        self._start_index_build()
         if config_error:
             self._status_detail("读取设置失败", config_error)
         self.root.protocol("WM_DELETE_WINDOW", self.close)
         self.root.after(80, self._poll)
         self.root.after(INTERVAL_MS, self._periodic)
+
+    def _start_index_build(self):
+        revision = self.revision
+        def report(done, total):
+            self.events.put(("progress", revision, f"正在后台构建向量索引 {done / max(1, total):.0%} · 期间可以正常提问"))
+        def finished(error):
+            self.events.put(("progress", revision, "向量索引构建失败，将使用精确检索。详情见状态。" if error
+                             else "向量索引已就绪。"))
+            if error:
+                self.details = f"向量索引构建失败\n\n{error}"
+        if self.library.build_index(report, finished):
+            self.status.set("首次处理大型知识库：正在后台构建向量索引，期间可以正常提问。")
 
     def _layout(self):
         global SCALE
@@ -262,6 +279,10 @@ class Desktop:
         ttk.Label(left, text="回答", style="Section.TLabel").pack(anchor="w", pady=(0, px(5)))
         answer_frame, self.answer = _text(left, rows=6, size=11)
         answer_frame.pack(fill="both", expand=True)
+        trail_frame = ttk.LabelFrame(left, text="检索过程", padding=(px(8), px(4)))
+        trail_frame.pack(fill="both", expand=True, pady=(px(9), 0))
+        trail_box, self.trail_widget = _text(trail_frame, rows=4, size=9, background=PAPER)
+        trail_box.pack(fill="both", expand=True)
         ttk.Label(right, text="检索原文", style="Section.TLabel").pack(anchor="w", pady=(0, px(5)))
         source_frame, self.sources = _list(right, 4)
         source_frame.pack(fill="x")
@@ -359,6 +380,8 @@ class Desktop:
         if phase == "encode":
             title += f" · 当前文件 {event['parts_done']} / {event['parts_total']} 个片段"
         self.phase.set(title)
+        if "files" in event:   # live document / chunk counts in the header while learning
+            self.stats.set(self._stats_text({**event, "size": self.index_size}))
         if discovering:
             self.progress_counts.set(f"已发现 {event['found']} 份文档 · 已识别无变化 {event['unchanged']} 份")
         elif event.get("total") is not None:
@@ -377,6 +400,8 @@ class Desktop:
             if phase in {"parse", "encode", "write"} and done + fraction >= 0.5 and self.scan_started is not None:
                 spent = time.monotonic() - self.scan_started
                 self.eta_seconds = max(0, spent * (total - done - fraction) / (done + fraction))
+            if phase in {"parse", "encode", "write"}:
+                title += f" · 已处理 {done}/{total} 份"
         if phase in {"parse", "encode", "write"}:
             self.status.set(f"{title} · {Path(event['path']).name}")
 
@@ -522,19 +547,18 @@ class Desktop:
         threading.Thread(target=run_task, name=f"LearnEvery-{work}", daemon=True).start()
 
     def _query(self, question, roots, extensions, cancel, progress):
+        """Run the agentic retrieval graph and return (answer, hits, trail)."""
         if not self.library.stats().get("chunks"):
-            return "知识库中还没有可检索的内容。请在“学习我的电脑”中查看扫描状态。", []
-        vector = self.models.query_vector(question)
-        if cancel.is_set():
-            return "", []
-        proposed = self.library.search(question, vector, limit=6)
+            return "知识库中还没有可检索的内容。请在“学习我的电脑”中查看扫描状态。", [], ""
         scope = [Path(root).resolve() for root in roots]
-        hits = [hit for hit in proposed if _in_scope(hit["path"], scope, extensions)]
+        agent = AgenticRAG(self.library, self.models, progress=progress, cancelled=cancel.is_set)
+        result = agent.run(question)
         if cancel.is_set():
-            return "", []
-        progress("正在根据原文生成回答…")
-        return self.models.answer(question, hits), hits
-
+            return "", [], ""
+        if result.error:
+            return f"提问失败：{result.error}", [], result.summary()
+        hits = [hit for hit in result.hits if _in_scope(hit["path"], scope, extensions)]
+        return result.answer, hits, result.summary()
     def _cancel(self):
         """Escape: pause the running scan, or drop the question being answered."""
         if self.active == "scan" and not self.cancel.is_set():
@@ -565,11 +589,15 @@ class Desktop:
                 event, revision, result = self.events.get_nowait()
             except queue.Empty:
                 break
-            current = revision == self.revision and not self.cancel.is_set()
             if event == "progress":
-                if current:
-                    self.status.set(str(result).replace("\n", " ")[:130])
+                if revision == self.revision:
+                    message = str(result).replace("\n", " ")[:130]
+                    # The agent reports every step; only the newest one is worth showing.
+                    if message != self.last_progress:
+                        self.last_progress = message
+                        self.status.set(message)
                 continue
+            current = revision == self.revision and not self.cancel.is_set()
             work, self.active = self.active, None
             aborted, self.aborted = self.aborted, None
             if work == "scan":
@@ -601,7 +629,9 @@ class Desktop:
 
     def _refresh_stats(self):
         try:
-            self.stats.set(self._stats_text(self.library.stats()))
+            stats = self.library.stats()
+            self.index_size = stats.get("size") or 0
+            self.stats.set(self._stats_text(stats))
         except Exception as exc:
             self.stats.set("索引暂不可读")
             self._status_detail("读取索引失败", str(exc))
@@ -617,6 +647,7 @@ class Desktop:
     def _scan_complete(self, result):
         self._learning_progress({**result, "phase": "complete"})
         if "files" in result and "chunks" in result:
+            self.index_size = result.get("size") or self.index_size
             self.stats.set(self._stats_text(result))
         else:
             self._refresh_stats()
@@ -660,8 +691,10 @@ class Desktop:
             self.answer_clock.set("")
         _write(self.answer, message)
         _write(self.excerpt, "")
+        if hasattr(self, "trail_widget"):
+            _write(self.trail_widget, "")
 
-    def _display_answer(self, answer, hits):
+    def _display_answer(self, answer, hits, trail=""):
         self._clear_evidence(answer)
         if self.answer_started is not None:
             self.answer_clock.set(f"完成 · {time.monotonic() - self.answer_started:.1f} 秒")
@@ -681,6 +714,8 @@ class Desktop:
         self.answer.configure(state="disabled")
         if hits:
             self._choose_source(citations[0] if citations else 0)
+        self.trail_text = trail
+        _write(self.trail_widget, trail or "")
         self.status.set("回答完成。点击引用编号可查看对应原文。" if citations else "本次查询缺少可引用的证据。")
 
     def _choose_source(self, index):
@@ -711,6 +746,7 @@ class Desktop:
     def close(self):
         self.stopping.set()
         self.cancel.set()
+        getattr(self.library, "close", lambda: None)()
         self.root.destroy()
 
 

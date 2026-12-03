@@ -1,0 +1,129 @@
+{
+  "fixture": "中文合成冒烟样例，仅用于回归检查",
+  "mode": "agent",
+  "file_count": 6,
+  "chunks": 8,
+  "index_seconds": 0.919,
+  "passed": 7,
+  "questions": [
+    {
+      "question": "出差住宾馆，每个人一晚最多能报多少钱？",
+      "expected_file": "差旅细则.md",
+      "expected_text": "480",
+      "ranked_files": [
+        "差旅细则.md",
+        "会务制度.txt",
+        "休假规定.txt",
+        "研发纪要.md",
+        "仓库清单.csv"
+      ],
+      "answer": "每个人一晚最多能报480元[1]",
+      "passed": true,
+      "rounds": 1,
+      "trail": "检索轮次：1\n查询改写：0 次\n· plan：单一问题，直接检索\n· retrieve：取回 8 个片段（第 1 轮）\n· grade：证据充分：\n· answer：生成 1 条结论\n· verify：引文校验通过",
+      "seconds": 3.852
+    },
+    {
+      "question": "AC-771 这台设备归谁管？",
+      "expected_file": "仓库清单.csv",
+      "expected_text": "林青",
+      "ranked_files": [
+        "仓库清单.csv",
+        "仓库清单.csv",
+        "仓库清单.csv",
+        "研发纪要.md",
+        "休假规定.txt"
+      ],
+      "answer": "AC-771 这台设备归林青管[1]",
+      "passed": true,
+      "rounds": 1,
+      "trail": "检索轮次：1\n查询改写：0 次\n· plan：单一问题，直接检索\n· retrieve：取回 8 个片段（第 1 轮）\n· grade：证据充分：\n· answer：生成 1 条结论\n· verify：引文校验通过",
+      "seconds": 2.416
+    },
+    {
+      "question": "远帆项目在哪儿试运行？",
+      "expected_file": "研发纪要.md",
+      "expected_text": "梧桐园区",
+      "ranked_files": [
+        "研发纪要.md",
+        "仓库清单.csv",
+        "会务制度.txt",
+        "仓库清单.csv",
+        "休假规定.txt"
+      ],
+      "answer": "远帆项目在梧桐园区试运行[1]",
+      "passed": true,
+      "rounds": 1,
+      "trail": "检索轮次：1\n查询改写：0 次\n· plan：单一问题，直接检索\n· retrieve：取回 8 个片段（第 1 轮）\n· grade：证据充分：\n· answer：生成 1 条结论\n· verify：引文校验通过",
+      "seconds": 2.05
+    },
+    {
+      "question": "订内部培训的场地需要提前多久？",
+      "expected_file": "会务制度.txt",
+      "expected_text": "五",
+      "ranked_files": [
+        "会务制度.txt",
+        "归档说明.txt",
+        "差旅细则.md",
+        "休假规定.txt",
+        "研发纪要.md"
+      ],
+      "answer": "需要提前五天预约场地[1]",
+      "passed": true,
+      "rounds": 1,
+      "trail": "检索轮次：1\n查询改写：0 次\n· plan：单一问题，直接检索\n· retrieve：取回 8 个片段（第 1 轮）\n· grade：证据充分：\n· answer：生成 1 条结论\n· verify：引文校验通过",
+      "seconds": 1.681
+    },
+    {
+      "question": "合同电子版要存多久？",
+      "expected_file": "归档说明.txt",
+      "expected_text": "八",
+      "ranked_files": [
+        "归档说明.txt",
+        "仓库清单.csv",
+        "休假规定.txt",
+        "差旅细则.md",
+        "会务制度.txt"
+      ],
+      "answer": "合同电子版要保存八年[1]",
+      "passed": true,
+      "rounds": 1,
+      "trail": "检索轮次：1\n查询改写：0 次\n· plan：单一问题，直接检索\n· retrieve：取回 8 个片段（第 1 轮）\n· grade：证据充分：\n· answer：生成 1 条结论\n· verify：引文校验通过",
+      "seconds": 1.884
+    },
+    {
+      "question": "公司给员工的餐补每天多少元？",
+      "expected_file": null,
+      "expected_text": null,
+      "ranked_files": [
+        "差旅细则.md",
+        "休假规定.txt",
+        "会务制度.txt",
+        "仓库清单.csv",
+        "研发纪要.md"
+      ],
+      "answer": "当前资料中没有足够的原文证据回答这个问题。",
+      "passed": true,
+      "rounds": 2,
+      "trail": "检索轮次：2\n查询改写：1 次\n· plan：单一问题，直接检索\n· retrieve：取回 8 个片段（第 1 轮）\n· grade：证据不足：未提及餐补金额\n· rewrite：改写为：员工出差期间每日的餐费补贴标准是多少？\n· retrieve：取回 8 个片段（第 2 轮）\n· grade：证据不足：未提及餐补金额",
+      "seconds": 1.54
+    },
+    {
+      "question": "AC-771 的购买价格是多少？",
+      "expected_file": null,
+      "expected_text": null,
+      "ranked_files": [
+        "仓库清单.csv",
+        "仓库清单.csv",
+        "差旅细则.md",
+        "会务制度.txt",
+        "研发纪要.md"
+      ],
+      "answer": "当前资料中没有足够的原文证据回答这个问题。",
+      "passed": true,
+      "rounds": 2,
+      "trail": "检索轮次：2\n查询改写：1 次\n· plan：单一问题，直接检索\n· retrieve：取回 8 个片段（第 1 轮）\n· grade：证据不足：未提及购买价格\n· rewrite：改写为：AC-771 的采购成本是多少？\n· retrieve：取回 8 个片段（第 2 轮）\n· grade：证据不足：未提及购买价格",
+      "seconds": 1.45
+    }
+  ]
+}

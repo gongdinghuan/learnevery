@@ -190,7 +190,7 @@ class Engine:
             raw.extend(C.string_at(data, self.dimension * C.sizeof(F)))
         return raw
 
-    def chat(self, messages):
+    def chat(self, messages, max_tokens=CHAT_ANSWER, grammar=None):
         lib = self.lib
         # Qwen3-4B-Instruct-2507's ChatML template. Escape control tokens in document data.
         prompt = "".join("<|im_start|>" + msg["role"] + "\n" + msg["content"].replace("<|", "<｜")
@@ -203,14 +203,15 @@ class Engine:
             self.decode(tokens[offset:offset + CHAT_BATCH])
         chain = lib.llama_sampler_chain_init(lib.llama_sampler_chain_default_params())
         try:
-            grammar = lib.llama_sampler_init_grammar(self.vocab, GRAMMAR, b"root")
-            if not grammar:
+            rules = grammar.encode() if isinstance(grammar, str) else (grammar or GRAMMAR)
+            grammar_sampler = lib.llama_sampler_init_grammar(self.vocab, rules, b"root")
+            if not grammar_sampler:
                 raise RuntimeError("无法加载回答的 JSON 约束。")
-            lib.llama_sampler_chain_add(chain, grammar)
+            lib.llama_sampler_chain_add(chain, grammar_sampler)
             lib.llama_sampler_chain_add(chain, lib.llama_sampler_init_greedy())
             output = bytearray()
             piece = C.create_string_buffer(1024)
-            for _ in range(CHAT_ANSWER):
+            for _ in range(max(1, int(max_tokens))):
                 token = lib.llama_sampler_sample(chain, self.ctx, -1)
                 if lib.llama_vocab_is_eog(self.vocab, token):
                     break
@@ -242,7 +243,15 @@ def main():
         for line in sys.stdin:
             try:
                 request = json.loads(line)
-                value = engine.embed(request) if role == "embed" else engine.chat(request)
+                if isinstance(request, dict) and "payload" in request:
+                    payload = request["payload"]
+                    options = {key: request[key] for key in ("max_tokens", "grammar") if key in request}
+                else:                      # older callers send the payload directly
+                    payload, options = request, {}
+                if role == "embed":
+                    value = engine.embed(payload)
+                else:
+                    value = engine.chat(payload, **options)
                 reply = {"value": value}
             except Exception as error:
                 reply = {"error": str(error)}
