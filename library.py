@@ -529,6 +529,7 @@ class Library:
                 if self._ann is not None:
                     self._ann.close()
                     self._ann = None
+        self._cache = None
 
     def build_index(self, on_progress=None, on_done=None):
         """Start a background build of the base index when the corpus is large enough.

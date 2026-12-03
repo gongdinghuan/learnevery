@@ -3,7 +3,7 @@
   "mode": "agent",
   "file_count": 6,
   "chunks": 8,
-  "index_seconds": 0.919,
+  "index_seconds": 0.99,
   "passed": 7,
   "questions": [
     {
@@ -21,7 +21,7 @@
       "passed": true,
       "rounds": 1,
       "trail": "检索轮次：1\n查询改写：0 次\n· plan：单一问题，直接检索\n· retrieve：取回 8 个片段（第 1 轮）\n· grade：证据充分：\n· answer：生成 1 条结论\n· verify：引文校验通过",
-      "seconds": 3.852
+      "seconds": 3.825
     },
     {
       "question": "AC-771 这台设备归谁管？",
@@ -38,7 +38,7 @@
       "passed": true,
       "rounds": 1,
       "trail": "检索轮次：1\n查询改写：0 次\n· plan：单一问题，直接检索\n· retrieve：取回 8 个片段（第 1 轮）\n· grade：证据充分：\n· answer：生成 1 条结论\n· verify：引文校验通过",
-      "seconds": 2.416
+      "seconds": 2.422
     },
     {
       "question": "远帆项目在哪儿试运行？",
@@ -55,7 +55,7 @@
       "passed": true,
       "rounds": 1,
       "trail": "检索轮次：1\n查询改写：0 次\n· plan：单一问题，直接检索\n· retrieve：取回 8 个片段（第 1 轮）\n· grade：证据充分：\n· answer：生成 1 条结论\n· verify：引文校验通过",
-      "seconds": 2.05
+      "seconds": 2.017
     },
     {
       "question": "订内部培训的场地需要提前多久？",
@@ -72,7 +72,7 @@
       "passed": true,
       "rounds": 1,
       "trail": "检索轮次：1\n查询改写：0 次\n· plan：单一问题，直接检索\n· retrieve：取回 8 个片段（第 1 轮）\n· grade：证据充分：\n· answer：生成 1 条结论\n· verify：引文校验通过",
-      "seconds": 1.681
+      "seconds": 1.702
     },
     {
       "question": "合同电子版要存多久？",
@@ -89,7 +89,7 @@
       "passed": true,
       "rounds": 1,
       "trail": "检索轮次：1\n查询改写：0 次\n· plan：单一问题，直接检索\n· retrieve：取回 8 个片段（第 1 轮）\n· grade：证据充分：\n· answer：生成 1 条结论\n· verify：引文校验通过",
-      "seconds": 1.884
+      "seconds": 1.858
     },
     {
       "question": "公司给员工的餐补每天多少元？",
@@ -106,7 +106,7 @@
       "passed": true,
       "rounds": 2,
       "trail": "检索轮次：2\n查询改写：1 次\n· plan：单一问题，直接检索\n· retrieve：取回 8 个片段（第 1 轮）\n· grade：证据不足：未提及餐补金额\n· rewrite：改写为：员工出差期间每日的餐费补贴标准是多少？\n· retrieve：取回 8 个片段（第 2 轮）\n· grade：证据不足：未提及餐补金额",
-      "seconds": 1.54
+      "seconds": 1.594
     },
     {
       "question": "AC-771 的购买价格是多少？",
@@ -123,7 +123,7 @@
       "passed": true,
       "rounds": 2,
       "trail": "检索轮次：2\n查询改写：1 次\n· plan：单一问题，直接检索\n· retrieve：取回 8 个片段（第 1 轮）\n· grade：证据不足：未提及购买价格\n· rewrite：改写为：AC-771 的采购成本是多少？\n· retrieve：取回 8 个片段（第 2 轮）\n· grade：证据不足：未提及购买价格",
-      "seconds": 1.45
+      "seconds": 1.47
     }
   ]
 }

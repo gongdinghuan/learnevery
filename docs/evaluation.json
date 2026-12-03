@@ -3,7 +3,7 @@
   "mode": "direct",
   "file_count": 6,
   "chunks": 8,
-  "index_seconds": 0.933,
+  "index_seconds": 1.019,
   "passed": 7,
   "questions": [
     {
@@ -21,7 +21,7 @@
       "passed": true,
       "rounds": 0,
       "trail": "",
-      "seconds": 3.482
+      "seconds": 3.398
     },
     {
       "question": "AC-771 这台设备归谁管？",
@@ -38,7 +38,7 @@
       "passed": true,
       "rounds": 0,
       "trail": "",
-      "seconds": 2.046
+      "seconds": 2.086
     },
     {
       "question": "远帆项目在哪儿试运行？",
@@ -55,7 +55,7 @@
       "passed": true,
       "rounds": 0,
       "trail": "",
-      "seconds": 1.653
+      "seconds": 1.579
     },
     {
       "question": "订内部培训的场地需要提前多久？",
@@ -72,7 +72,7 @@
       "passed": true,
       "rounds": 0,
       "trail": "",
-      "seconds": 1.213
+      "seconds": 1.194
     },
     {
       "question": "合同电子版要存多久？",
@@ -89,7 +89,7 @@
       "passed": true,
       "rounds": 0,
       "trail": "",
-      "seconds": 1.588
+      "seconds": 1.469
     },
     {
       "question": "公司给员工的餐补每天多少元？",
@@ -106,7 +106,7 @@
       "passed": true,
       "rounds": 0,
       "trail": "",
-      "seconds": 0.233
+      "seconds": 0.26
     },
     {
       "question": "AC-771 的购买价格是多少？",
@@ -123,7 +123,7 @@
       "passed": true,
       "rounds": 0,
       "trail": "",
-      "seconds": 0.25
+      "seconds": 0.269
     }
   ]
 }

@@ -46,12 +46,16 @@ def main():
     with single_writer(args.data_dir):
         from desktop import run
         from library import Library
+        from memory import Memory
         library = Library(args.data_dir / "library.sqlite3")
+        memory = Memory(args.data_dir / "memory.sqlite3")
         models = Models(Path(__file__).resolve().parent, args.data_dir)
         try:
-            run(library, models, args.data_dir)
+            run(library, models, args.data_dir, memory)
         finally:
             models.close()
+            memory.close()
+            library.close()
 
 
 if __name__ == "__main__":

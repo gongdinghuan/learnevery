@@ -5,20 +5,26 @@ from agent import AgenticRAG, Cancelled
 
 class FakeModels:
     """Stands in for the local model: scripted answers per node."""
-    def __init__(self, plan=None, grades=None, rewrites=None, claims=None, repair=None):
+    def __init__(self, plan=None, grades=None, rewrites=None, claims=None, repair=None, resolved=None):
         self.plan_result = plan
         self.grades = list(grades or [])
         self.rewrites = list(rewrites or [])
         self.claims = list(claims or [])
         self.repair_result = repair
+        self.resolved = resolved
         self.calls = []
         self.rewrite_reasons = []
+        self.analysis_flags = []
         self.last_claims = []
         self.no_evidence = "没有证据。"
 
     def plan(self, question):
         self.calls.append("plan")
         return self.plan_result or []
+
+    def resolve(self, question, context):
+        self.calls.append("resolve")
+        return self.resolved or question
 
     def query_vector(self, question):
         self.calls.append("query:" + question)
@@ -34,8 +40,9 @@ class FakeModels:
         self.rewrite_reasons.append(reason)
         return self.rewrites.pop(0) if self.rewrites else question
 
-    def answer(self, question, hits):
+    def answer(self, question, hits, memories=None, analysis=False):
         self.calls.append("answer")
+        self.analysis_flags.append(analysis)
         self.last_claims = self.claims.pop(0) if self.claims else []
         return "答案：" + question
 

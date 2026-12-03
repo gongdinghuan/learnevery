@@ -12,7 +12,7 @@ REQUIRED = (
     "runtime/python/python.exe", "runtime/python/pythonw.exe",
     "runtime/llama/llama.dll", "runtime/llama/ggml-cuda.dll", "models/chat.gguf", "models/embed.gguf",
     "Start.cmd", "app.py", "inference.py", "native_worker.py", "library.py", "vector_index.py", "agent.py",
-    "desktop.py", "README.md", "THIRD-PARTY-NOTICES.md",
+    "memory.py", "tasks.py", "desktop.py", "README.md", "THIRD-PARTY-NOTICES.md",
 )
 
 

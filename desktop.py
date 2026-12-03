@@ -12,6 +12,7 @@ import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
 from agent import AgenticRAG
+from tasks import TaskRunner
 
 
 FORMATS = (".pdf", ".docx", ".xlsx", ".pptx", ".md", ".txt", ".csv")
@@ -119,9 +120,18 @@ def _write(widget, text):
     widget.configure(state="disabled")
 
 
+def _append(widget, text):
+    """Append to a read-only text widget."""
+    widget.configure(state="normal")
+    widget.insert("end", text + "\n")
+    widget.see("end")
+    widget.configure(state="disabled")
+
+
 class Desktop:
-    def __init__(self, root, library, models, data_dir):
+    def __init__(self, root, library, models, data_dir, memory=None):
         self.root, self.library, self.models = root, library, models
+        self.memory = memory
         self.config_path = Path(data_dir) / "settings.json"
         self.events = queue.Queue()
         self.progress_lock = threading.Lock()
@@ -133,6 +143,9 @@ class Desktop:
         self.aborted = None
         self.ticks = 0
         self.last_progress = ""
+        self.conversation_id = None
+        self.analysis_mode = False
+        self.current_task = None
         self.stopping = threading.Event()
         self.cancel = threading.Event()
         self.revision = 0
@@ -156,6 +169,9 @@ class Desktop:
         self.status.set("请选择学习目录，然后保存。" if not self.roots else "正在准备知识库…")
         self._refresh_stats()
         self._start_index_build()
+        self._new_conversation()
+        self._refresh_memory()
+        self._refresh_tasks()
         if config_error:
             self._status_detail("读取设置失败", config_error)
         self.root.protocol("WM_DELETE_WINDOW", self.close)
@@ -234,15 +250,24 @@ class Desktop:
         self.tabs.pack(side="top", fill="both", expand=True, padx=px(14), pady=(px(12), 0))
         self.qa = ttk.Frame(self.tabs, padding=(px(15), px(12)))
         self.learn = ttk.Frame(self.tabs, padding=(px(15), px(12)))
-        self.tabs.add(self.qa, text="知识库问答")
+        self.memory_page = ttk.Frame(self.tabs, padding=(px(15), px(12)))
+        self.tasks_page = ttk.Frame(self.tabs, padding=(px(15), px(12)))
+        self.tabs.add(self.qa, text="对话")
         self.tabs.add(self.learn, text="学习我的电脑")
+        self.tabs.add(self.memory_page, text="长期记忆")
+        self.tabs.add(self.tasks_page, text="长程任务")
         self._questions_layout()
         self._learning_layout()
+        self._memory_layout()
+        self._tasks_layout()
 
     def _shortcuts(self):
         bindings = {"<Control-Return>": self.ask, "<Control-l>": lambda event: self.question.focus_set(),
                     "<Control-1>": lambda event: self.tabs.select(self.qa),
                     "<Control-2>": lambda event: self.tabs.select(self.learn),
+                    "<Control-3>": lambda event: self.tabs.select(self.memory_page),
+                    "<Control-4>": lambda event: self.tabs.select(self.tasks_page),
+                    "<Control-n>": lambda event: self._new_conversation(),
                     "<F5>": lambda event: self.rescan(), "<Escape>": lambda event: self._cancel()}
         for sequence, handler in bindings.items():
             self.root.bind_all(sequence, handler)
@@ -253,7 +278,9 @@ class Desktop:
         page.rowconfigure(3, weight=1)
         heading = ttk.Frame(page)
         heading.grid(row=0, column=0, sticky="ew")
-        ttk.Label(heading, text="向本地文档提问", style="Title.TLabel").pack(side="left")
+        ttk.Label(heading, text="对话", style="Title.TLabel").pack(side="left")
+        self.conversation_title = tk.StringVar(value="新对话")
+        ttk.Label(heading, textvariable=self.conversation_title, style="Hint.TLabel").pack(side="left", padx=(px(12), 0))
         self.answer_clock = tk.StringVar()
         ttk.Label(heading, textvariable=self.answer_clock, style="Hint.TLabel").pack(side="right", pady=(8, 0))
 
@@ -264,26 +291,43 @@ class Desktop:
         self.question.bind("<Return>", lambda event: self.ask())
         self.ask_button = ttk.Button(composer, text="提问", style="Accent.TButton", command=self.ask)
         self.ask_button.pack(side="right")
-        ttk.Label(page, text="回车提问 · Ctrl+L 聚焦输入框 · Ctrl+1 / Ctrl+2 切换页面 · F5 重新扫描 · Esc 取消当前任务",
+        self.analyze_button = ttk.Button(composer, text="分析", command=self.ask_analysis)
+        self.analyze_button.pack(side="right", padx=(0, px(6)))
+        ttk.Label(page, text="回车提问 · 分析按钮做带依据的分析 · Ctrl+N 新对话 · Ctrl+1~4 切换页面 · F5 重新扫描 · Esc 取消",
                   style="Hint.TLabel").grid(row=2, column=0, sticky="w", pady=(0, px(8)))
 
         body = ttk.Frame(page)
         body.grid(row=3, column=0, sticky="nsew")
-        body.columnconfigure(0, weight=5, uniform="panes")
-        body.columnconfigure(1, weight=4, uniform="panes")
+        body.columnconfigure(0, weight=2, uniform="panes")
+        body.columnconfigure(1, weight=5, uniform="panes")
+        body.columnconfigure(2, weight=3, uniform="panes")
         body.rowconfigure(0, weight=1)
-        left = ttk.Frame(body)
+
+        sessions = ttk.Frame(body)
+        sessions.grid(row=0, column=0, sticky="nsew", padx=(0, px(9)))
         right = ttk.Frame(body)
-        left.grid(row=0, column=0, sticky="nsew", padx=(0, px(9)))
-        right.grid(row=0, column=1, sticky="nsew", padx=(px(9), 0))
-        ttk.Label(left, text="回答", style="Section.TLabel").pack(anchor="w", pady=(0, px(5)))
-        answer_frame, self.answer = _text(left, rows=6, size=11)
-        answer_frame.pack(fill="both", expand=True)
-        trail_frame = ttk.LabelFrame(left, text="检索过程", padding=(px(8), px(4)))
+        right.grid(row=0, column=2, sticky="nsew", padx=(px(9), 0))
+        middle = ttk.Frame(body)
+        middle.grid(row=0, column=1, sticky="nsew", padx=(0, px(9)))
+
+        session_head = ttk.Frame(sessions)
+        session_head.pack(fill="x", pady=(0, px(5)))
+        ttk.Label(session_head, text="会话", style="Section.TLabel").pack(side="left")
+        ttk.Button(session_head, text="新建", command=self._new_conversation).pack(side="right")
+        session_frame, self.sessions_list = _list(sessions, 6, multiple=False)
+        session_frame.pack(fill="both", expand=True)
+        self.sessions_list.bind("<<ListboxSelect>>", lambda event: self._load_conversation())
+        ttk.Button(sessions, text="删除会话", command=self._delete_conversation).pack(fill="x", pady=(px(6), 0))
+
+        ttk.Label(middle, text="对话记录", style="Section.TLabel").pack(anchor="w", pady=(0, px(5)))
+        chat_frame, self.chat = _text(middle, rows=12, size=11)
+        chat_frame.pack(fill="both", expand=True)
+        trail_frame = ttk.LabelFrame(middle, text="最近一次检索过程", padding=(px(8), px(4)))
         trail_frame.pack(fill="both", expand=True, pady=(px(9), 0))
         trail_box, self.trail_widget = _text(trail_frame, rows=4, size=9, background=PAPER)
         trail_box.pack(fill="both", expand=True)
-        ttk.Label(right, text="检索原文", style="Section.TLabel").pack(anchor="w", pady=(0, px(5)))
+
+        ttk.Label(right, text="引用原文", style="Section.TLabel").pack(anchor="w", pady=(0, px(5)))
         source_frame, self.sources = _list(right, 4)
         source_frame.pack(fill="x")
         self.sources.bind("<<ListboxSelect>>", lambda event: self._show_source())
@@ -358,6 +402,63 @@ class Desktop:
     def _go_to_questions(self):
         self.tabs.select(self.qa)
         self.question.focus_set()
+
+    def _memory_layout(self):
+        page = self.memory_page
+        page.columnconfigure(0, weight=1)
+        page.rowconfigure(1, weight=1)
+        head = ttk.Frame(page)
+        head.pack(fill="x", pady=(0, px(8)))
+        ttk.Label(head, text="长期记忆", style="Title.TLabel").pack(side="left")
+        self.memory_count = tk.StringVar()
+        ttk.Label(head, textvariable=self.memory_count, style="Hint.TLabel").pack(side="left", padx=(px(12), 0))
+        ttk.Button(head, text="刷新", command=self._refresh_memory).pack(side="right")
+        ttk.Button(head, text="全部清除", command=self._clear_memory).pack(side="right", padx=(0, px(6)))
+        frame, self.memory_list = _text(page, rows=14, size=10)
+        frame.pack(fill="both", expand=True)
+        ttk.Label(page, text="记忆来自已通过引文校验的结论，每条都保留来源文件与位置；回答时会被一并交给模型作为上下文。",
+                  style="Hint.TLabel").pack(anchor="w", pady=(px(8), 0))
+
+    def _tasks_layout(self):
+        page = self.tasks_page
+        page.columnconfigure(0, weight=1)
+        page.rowconfigure(2, weight=1)
+        head = ttk.Frame(page)
+        head.pack(fill="x", pady=(0, px(8)))
+        ttk.Label(head, text="长程任务", style="Title.TLabel").pack(side="left")
+        self.task_status = tk.StringVar()
+        ttk.Label(head, textvariable=self.task_status, style="Hint.TLabel").pack(side="left", padx=(px(12), 0))
+        ttk.Button(head, text="刷新", command=self._refresh_tasks).pack(side="right")
+
+        goal_row = ttk.Frame(page)
+        goal_row.pack(fill="x", pady=(0, px(8)))
+        ttk.Label(goal_row, text="任务目标", style="Section.TLabel").pack(side="left", padx=(0, px(8)))
+        self.task_goal = ttk.Entry(goal_row, font=(FONT, 11))
+        self.task_goal.pack(side="left", fill="both", expand=True, padx=(0, px(8)))
+        ttk.Button(goal_row, text="创建并执行", style="Accent.TButton", command=self._create_task).pack(side="right")
+
+        body = ttk.Frame(page)
+        body.pack(fill="both", expand=True)
+        body.columnconfigure(0, weight=3, uniform="panes")
+        body.columnconfigure(1, weight=5, uniform="panes")
+        body.rowconfigure(0, weight=1)
+        left = ttk.Frame(body)
+        right = ttk.Frame(body)
+        left.grid(row=0, column=0, sticky="nsew", padx=(0, px(9)))
+        right.grid(row=0, column=1, sticky="nsew", padx=(px(9), 0))
+        ttk.Label(left, text="任务列表", style="Section.TLabel").pack(anchor="w", pady=(0, px(5)))
+        task_frame, self.task_list = _list(left, 8, multiple=False)
+        task_frame.pack(fill="both", expand=True)
+        self.task_list.bind("<<ListboxSelect>>", lambda event: self._show_task())
+        buttons = ttk.Frame(left)
+        buttons.pack(fill="x", pady=(px(8), 0))
+        ttk.Button(buttons, text="继续执行", command=self._resume_task).pack(side="left")
+        ttk.Button(buttons, text="删除任务", command=self._delete_task).pack(side="left", padx=px(7))
+        ttk.Label(right, text="任务报告", style="Section.TLabel").pack(anchor="w", pady=(0, px(5)))
+        report_frame, self.task_report = _text(right, rows=12, size=10)
+        report_frame.pack(fill="both", expand=True)
+        ttk.Label(right, text="任务的每一步都会保存进度，关闭窗口后可以继续执行。",
+                  style="Hint.TLabel").pack(anchor="w", pady=(px(6), 0))
 
     def _learning_progress(self, event):
         phase = event["phase"]
@@ -477,6 +578,15 @@ class Desktop:
         self.root.after(INTERVAL_MS, self._periodic)
 
     def ask(self):
+        self.analysis_mode = False
+        self._ask_common()
+
+    def ask_analysis(self):
+        """Answer with an analysis (conclusion plus supporting quotes), not a lookup."""
+        self.analysis_mode = True
+        self._ask_common()
+
+    def _ask_common(self):
         question = self.question.get().strip()
         if self.active == "ask" or self.next_question is not None:
             return
@@ -490,6 +600,11 @@ class Desktop:
             return
         self.next_question = question
         self.ask_button.state(["disabled"])
+        self.analyze_button.state(["disabled"])
+        if self.conversation_id is None:
+            self._new_conversation()
+        self._append_chat("你", question)
+        self.question.delete(0, "end")
         self._clear_evidence("正在查询本地知识库…")
         if self.active == "scan":
             self.cancel.set()
@@ -497,6 +612,76 @@ class Desktop:
             self.phase.set("正在暂停学习，随后处理提问")
             self.status.set("正在暂停扫描，随后处理问题…")
         self._dispatch()
+
+    # ---- conversations ----------------------------------------------------
+
+    def _new_conversation(self):
+        if self.memory is None:
+            return
+        self.conversation_id = self.memory.start_conversation()
+        self.conversation_title.set("新对话")
+        _write(self.chat, "")
+        self._refresh_sessions()
+        self._clear_evidence("提问后，可以在这里查看回答和引用。")
+
+    def _refresh_sessions(self):
+        if self.memory is None:
+            return
+        self.sessions_list.delete(0, "end")
+        for row in self.memory.conversations():
+            self.sessions_list.insert("end", f"{row['title']}（{row['messages']}）")
+            if row["id"] == self.conversation_id:
+                index = self.sessions_list.size() - 1
+                self.sessions_list.selection_set(index)
+                self.sessions_list.see(index)
+                self.conversation_title.set(row["title"])
+
+    def _load_conversation(self):
+        selected = self.sessions_list.curselection()
+        if not selected or self.memory is None:
+            return
+        rows = self.memory.conversations()
+        index = selected[0]
+        if index >= len(rows):
+            return
+        self.conversation_id = rows[index]["id"]
+        self.conversation_title.set(rows[index]["title"])
+        _write(self.chat, "")
+        for message in self.memory.messages(self.conversation_id):
+            self._append_chat("你" if message["role"] == "user" else "助手", message["content"])
+
+    def _delete_conversation(self):
+        if self.memory is None or self.conversation_id is None:
+            return
+        self.memory.delete_conversation(self.conversation_id)
+        self._new_conversation()
+        self.status.set("会话已删除。")
+
+    def _append_chat(self, role, text, citations=None):
+        """Append a turn to the conversation view; citation numbers become clickable."""
+        widget = self.chat
+        widget.configure(state="normal")
+        if widget.index("end-1c").split(".")[0] != "1.0":
+            widget.insert("end", "\n")
+        start = widget.index("end-1c")
+        widget.insert("end", f"{role}：")
+        if role == "助手":
+            # Tag the citation numbers of this answer so they can be clicked.
+            offset = len(f"{role}：")
+            for match in re.finditer(r"\[(\d+)\]", text):
+                index = int(match[1]) - 1
+                if not 0 <= index < len(self.hits):
+                    continue
+                tag = f"source_{index}_{len(self.hits)}"
+                begin = f"{start}+{offset + match.start()}c"
+                end = f"{start}+{offset + match.end()}c"
+                widget.tag_add(tag, begin, end)
+                widget.tag_configure(tag, foreground=TEAL, underline=True)
+                widget.tag_bind(tag, "<Button-1>",
+                               lambda event, i=index: self._choose_source(i))
+        widget.insert("end", f"{text}\n")
+        widget.see("end")
+        widget.configure(state="disabled")
 
     def _dispatch(self):
         if self.active or self.stopping.is_set():
@@ -508,6 +693,7 @@ class Desktop:
             work, question = "ask", self.next_question
             self.next_question = None
             self.ask_button.state(["disabled"])
+            self.analyze_button.state(["disabled"])
             self.status.set("正在检索文档…")
             self.answer_started = time.monotonic()
         elif self.scan_pending:
@@ -519,6 +705,7 @@ class Desktop:
             self._learning_progress(dict(phase="discover", found=0, unchanged=0))
         else:
             self.ask_button.state(["!disabled"])
+            self.analyze_button.state(["!disabled"])
             return
         self.active = work
 
@@ -551,7 +738,11 @@ class Desktop:
         if not self.library.stats().get("chunks"):
             return "知识库中还没有可检索的内容。请在“学习我的电脑”中查看扫描状态。", [], ""
         scope = [Path(root).resolve() for root in roots]
-        agent = AgenticRAG(self.library, self.models, progress=progress, cancelled=cancel.is_set)
+        context = self.memory.recent_context(self.conversation_id) if self.memory else []
+        agent = AgenticRAG(self.library, self.models, memory=self.memory, progress=progress,
+                           cancelled=cancel.is_set)
+        agent.context = context
+        agent.analysis = self.analysis_mode
         result = agent.run(question)
         if cancel.is_set():
             return "", [], ""
@@ -607,6 +798,15 @@ class Desktop:
                     self.status.set("学习已暂停。按 F5 立即继续，或等待下一次定时检查。")
                 elif not current:
                     self.phase.set("学习已暂停" if self.next_question else "正在切换学习范围")
+            elif work == "task" and event == "task-done":
+                task_id, report = result
+                self._refresh_tasks()
+                _write(self.task_report, report if isinstance(report, str) else str(report))
+                self.current_task = task_id
+                self.status.set("任务已完成。" if current else "任务已暂停，可继续执行。")
+                self.ask_button.state(["!disabled"])
+                self.analyze_button.state(["!disabled"])
+                continue
             if current:
                 if event == "error":
                     label = "扫描失败" if work == "scan" else "提问失败"
@@ -618,12 +818,13 @@ class Desktop:
                         self.phase.set("学习中断 · 点击「查看状态」")
                 elif work == "scan":
                     self._scan_complete(result)
-                else:
+                elif work == "ask":
                     self._display_answer(*result)
             elif work == "ask" and aborted == "ask":
                 self._clear_evidence("已取消本次提问。")
                 self.status.set("已取消本次提问。")
             self.ask_button.state(["!disabled"])
+            self.analyze_button.state(["!disabled"])
         self._dispatch()
         self.root.after(POLL_ACTIVE_MS if self.active else POLL_IDLE_MS, self._poll)
 
@@ -689,10 +890,9 @@ class Desktop:
         self.open_button.state(["disabled"])
         if hasattr(self, "answer_clock"):
             self.answer_clock.set("")
-        _write(self.answer, message)
-        _write(self.excerpt, "")
         if hasattr(self, "trail_widget"):
             _write(self.trail_widget, "")
+        self._last_answer = ""
 
     def _display_answer(self, answer, hits, trail=""):
         self._clear_evidence(answer)
@@ -701,22 +901,33 @@ class Desktop:
         self.hits = hits
         for index, hit in enumerate(hits):
             self.sources.insert("end", f"[{index + 1}]  {Path(hit['path']).name}  ·  {hit['location']}")
-        self.answer.configure(state="normal")
         citations = []
         for match in re.finditer(r"\[(\d+)\]", answer):
             index = int(match[1]) - 1
             if 0 <= index < len(hits):
                 citations.append(index)
-                tag = f"source_{index}"
-                self.answer.tag_add(tag, f"1.0+{match.start()}c", f"1.0+{match.end()}c")
-                self.answer.tag_configure(tag, foreground=TEAL, underline=True)
-                self.answer.tag_bind(tag, "<Button-1>", lambda event, i=index: self._choose_source(i))
-        self.answer.configure(state="disabled")
         if hits:
             self._choose_source(citations[0] if citations else 0)
-        self.trail_text = trail
         _write(self.trail_widget, trail or "")
+        self._append_chat("助手", answer)
+        self._save_turn(answer, hits)
         self.status.set("回答完成。点击引用编号可查看对应原文。" if citations else "本次查询缺少可引用的证据。")
+
+    def _save_turn(self, answer, hits):
+        """Store the turn in the conversation and extract verified facts into memory."""
+        if self.memory is None or self.conversation_id is None:
+            return
+        citations = [{"path": hit["path"], "location": hit["location"], "snippet": hit["text"][:200]}
+                     for hit in hits]
+        self.memory.add_message(self.conversation_id, "assistant", answer, citations)
+        claims = getattr(self.models, "last_claims", [])
+        try:
+            stored = self.memory.remember(self.conversation_id, claims, hits, embed=self.models.embed)
+        except Exception:
+            stored = 0
+        if stored:
+            self._refresh_memory()
+        self._refresh_sessions()
 
     def _choose_source(self, index):
         self.sources.selection_clear(0, "end")
@@ -743,16 +954,146 @@ class Desktop:
         except OSError as exc:
             messagebox.showerror("无法打开文件", str(exc), parent=self.root)
 
+    # ---- long-term memory -------------------------------------------------
+
+    def _refresh_memory(self):
+        if self.memory is None:
+            return
+        try:
+            facts = self.memory.facts()
+        except Exception as exc:
+            self.memory_count.set("记忆不可读")
+            self._status_detail("读取记忆失败", str(exc))
+            return
+        self.memory_count.set(f"{len(facts)} 条")
+        _write(self.memory_list, "")
+        if not facts:
+            _write(self.memory_list, "还没有长期记忆。回答中通过引文校验的结论会自动记在这里。")
+            return
+        for fact in facts:
+            source = f"{Path(fact['path']).name} {fact['location']}".strip() if fact["path"] else ""
+            quote = fact["quote"]
+            text = f"· {fact['content']}"
+            if source:
+                text += f"\n    出处：{source}"
+            if quote:
+                text += f"\n    引文：{quote[:80]}"
+            _append(self.memory_list, text)
+
+    def _clear_memory(self):
+        if self.memory is None:
+            return
+        if not messagebox.askyesno("清除长期记忆", "确定要删除全部长期记忆吗？此操作不可撤销。",
+                                   parent=self.root):
+            return
+        self.memory.clear_facts()
+        self._refresh_memory()
+        self.status.set("长期记忆已清空。")
+
+    # ---- long-running tasks -----------------------------------------------
+
+    def _refresh_tasks(self):
+        if self.memory is None:
+            return
+        try:
+            tasks = self.memory.tasks()
+        except Exception as exc:
+            self.task_status.set("任务不可读")
+            self._status_detail("读取任务失败", str(exc))
+            return
+        self.task_status.set(f"{len(tasks)} 个")
+        self.task_list.delete(0, "end")
+        self._task_rows = tasks
+        for row in tasks:
+            state = {"running": "进行中", "paused": "已暂停", "done": "已完成"}.get(row["status"], row["status"])
+            self.task_list.insert("end", f"[{state}] {row['title']}  {row['done']}/{row['total']} 步")
+
+    def _create_task(self):
+        goal = self.task_goal.get().strip()
+        if not goal:
+            self.status.set("请填写任务目标。")
+            return
+        if self.memory is None:
+            return
+        task_id = self.memory.create_task(goal)
+        self.current_task = task_id
+        self._refresh_tasks()
+        self.status.set("任务已创建，正在分解步骤…")
+        self._run_task_async(task_id, resume=False)
+
+    def _resume_task(self):
+        if self.current_task is None:
+            self.status.set("请先在列表中选择一个任务。")
+            return
+        self._run_task_async(self.current_task, resume=True)
+
+    def _run_task_async(self, task_id, resume):
+        if self.active:
+            self.status.set("正在处理其他任务，请稍候。")
+            return
+        revision = self.revision
+        cancel = self.cancel = threading.Event()
+        self.active = "task"
+        self.ask_button.state(["disabled"])
+        self.analyze_button.state(["disabled"])
+
+        def run():
+            try:
+                runner = TaskRunner(self.library, self.models, self.memory,
+                                    progress=lambda message: self.events.put(("progress", revision, message)),
+                                    cancelled=cancel.is_set)
+                report = runner.execute(task_id, self.conversation_id, resume=resume)
+                self.events.put(("task-done", revision, (task_id, report)))
+            except Cancelled:
+                self.events.put(("task-done", revision, (task_id, "任务已暂停，可以随时继续。")))
+            except Exception as exc:
+                self.events.put(("error", revision, f"任务失败：{exc}"))
+
+        threading.Thread(target=run, name="LearnEvery-task", daemon=True).start()
+
+    def _show_task(self):
+        selected = self.task_list.curselection()
+        if not selected or self.memory is None:
+            return
+        rows = getattr(self, "_task_rows", [])
+        if selected[0] >= len(rows):
+            return
+        row = rows[selected[0]]
+        self.current_task = row["id"]
+        task = self.memory.task(row["id"])
+        if not task:
+            return
+        lines = [f"目标：{task['goal']}", ""]
+        for index, step in enumerate(task["steps"], 1):
+            mark = {"done": "完成", "failed": "失败", "pending": "待执行"}.get(step.get("status"), step.get("status"))
+            lines.append(f"{index}. [{mark}] {step['question']}")
+            if step.get("answer"):
+                lines.append(f"   {step['answer']}")
+            for citation in step.get("citations", []):
+                lines.append(f"   ↳ {Path(citation['path']).name} {citation['location']}")
+        _write(self.task_report, "\n".join(lines))
+
+    def _delete_task(self):
+        if self.memory is None or self.current_task is None:
+            return
+        self.memory.delete_task(self.current_task)
+        self.current_task = None
+        self._refresh_tasks()
+        _write(self.task_report, "")
+        self.status.set("任务已删除。")
+
     def close(self):
         self.stopping.set()
         self.cancel.set()
         getattr(self.library, "close", lambda: None)()
+        if self.memory is not None:
+            self.memory.close()
         self.root.destroy()
 
 
-def run(library, models, data_dir: Path):
+def run(library, models, data_dir: Path, memory=None):
     root = tk.Tk()
-    desktop = Desktop(root, library, models, data_dir)
+    desktop = Desktop(root, library, models, data_dir, memory)
     try:
         root.mainloop()
     finally:

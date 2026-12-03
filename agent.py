@@ -34,6 +34,13 @@ class AgentState:
     gap: str = ""
     trail: list = field(default_factory=list)
     error: str = ""
+    # multi-turn
+    context: list = field(default_factory=list)      # previous turns of this conversation
+    memories: list = field(default_factory=list)     # entries recalled from long-term memory
+    resolved: str = ""                                # the question after resolving references
+    # long-running task
+    task: dict = field(default_factory=dict)         # task record when running one
+    step_index: int = 0
 
     def note(self, node, detail, **extra):
         entry = {"node": node, "detail": detail, "at": time.monotonic()}
@@ -51,9 +58,14 @@ class AgentResult:
     rewrites: list = field(default_factory=list)
     error: str = ""
     sufficient: bool = False
+    memories: list = field(default_factory=list)
+    claims: list = field(default_factory=list)
+    task: dict = field(default_factory=dict)
 
     def summary(self):
         lines = [f"检索轮次：{self.rounds}", f"查询改写：{len(self.rewrites)} 次"]
+        if self.memories:
+            lines.append(f"长期记忆：{len(self.memories)} 条")
         for entry in self.trail:
             lines.append(f"· {entry['node']}：{entry['detail']}")
         return "\n".join(lines)
@@ -80,12 +92,16 @@ class AgenticRAG:
     MAX_ROUNDS = 2          # retrieve attempts per question
     MAX_REPAIRS = 1         # answer rewrites after a failed verification
     CANDIDATES = 8          # passages fetched per retrieval round
+    MAX_MEMORIES = 5        # long-term facts handed to the model
 
-    def __init__(self, library, models, progress=None, cancelled=None):
+    def __init__(self, library, models, memory=None, progress=None, cancelled=None):
         self.library = library
         self.models = models
+        self.memory = memory
         self.progress = progress or (lambda message: None)
         self.cancelled = cancelled or (lambda: False)
+        self.context = []      # previous turns of the conversation
+        self.analysis = False  # answer with an analysis instead of a plain lookup
 
     def _check(self):
         if self.cancelled():
@@ -93,9 +109,11 @@ class AgenticRAG:
 
     def run(self, question, scope=None):
         """Answer the question; returns an AgentResult."""
-        state = AgentState(question=question.strip())
+        state = AgentState(question=question.strip(), context=list(self.context))
         try:
             self.progress("正在分析问题…")
+            self._recall(state)
+            self._resolve(state)
             self._plan(state)
             self._retrieve(state)
             self._grade(state)
@@ -114,7 +132,8 @@ class AgenticRAG:
                 state.answer = self.models.no_evidence
             result = AgentResult(answer=state.answer, hits=state.hits, trail=state.trail,
                                  rounds=state.attempts, rewrites=state.rewrites,
-                                 sufficient=state.sufficient)
+                                 sufficient=state.sufficient, memories=state.memories,
+                                 claims=state.claims)
             return result
         except Cancelled:
             return AgentResult(answer="", hits=state.hits, trail=state.trail, rounds=state.attempts)
@@ -124,6 +143,50 @@ class AgenticRAG:
 
     # ---- nodes -----------------------------------------------------------
 
+    def _recall(self, state):
+        """Look up what is already known about this topic in long-term memory."""
+        self._check()
+        if self.memory is None:
+            return
+        try:
+            found = self.memory.search(state.question, limit=self.MAX_MEMORIES,
+                                       embed=self.models.embed)
+        except Exception as exc:
+            state.note("recall", f"记忆检索失败：{exc}")
+            return
+        # Only facts and previous answers are useful context; raw questions are not.
+        useful = [entry for entry in found if entry["kind"] == "fact" or entry["role"] == "assistant"]
+        state.memories = useful[:self.MAX_MEMORIES]
+        if state.memories:
+            state.note("recall", f"想起 {len(state.memories)} 条相关记忆", count=len(state.memories))
+        else:
+            state.note("recall", "没有找到相关记忆")
+
+    def _resolve(self, state):
+        """Rewrite a follow-up question into a standalone one."""
+        self._check()
+        question = state.question
+        if not state.context:
+            state.resolved = question
+            return
+        # Only questions that look like follow-ups need resolving.
+        pronouns = ("它", "他", "她", "这个", "那个", "上述", "前面", "刚才", "还有", "继续", "以及")
+        if not any(word in question for word in pronouns) and len(question) < 8:
+            state.resolved = question
+            return
+        try:
+            resolved = self.models.resolve(question, state.context)
+        except Exception as exc:
+            state.note("resolve", f"指代消解失败，按原问题处理：{exc}")
+            state.resolved = question
+            return
+        resolved = (resolved or "").strip()
+        if resolved and resolved != question:
+            state.resolved = resolved
+            state.note("resolve", f"结合上文理解为：{resolved}")
+        else:
+            state.resolved = question
+
     def _plan(self, state):
         """Split the question into sub-questions when it clearly asks several things.
 
@@ -132,7 +195,7 @@ class AgenticRAG:
         to over-split, so parts that repeat each other are merged back.
         """
         self._check()
-        question = state.question
+        question = state.resolved or state.question
         state.sub_questions = [question]
         marks = len(re.findall(r"[？?]", question))
         parts = [part for part in re.split(r"[？?]", question) if len(part.strip()) >= 3]
@@ -196,7 +259,7 @@ class AgenticRAG:
             state.note("grade", "没有取到片段，证据不足")
             return
         self.progress("正在评估证据是否充分…")
-        verdict = self.models.grade(state.question, state.hits)
+        verdict = self.models.grade(state.resolved or state.question, state.hits)
         state.sufficient = bool(verdict.get("sufficient"))
         state.retry_possible = True
         state.gap = verdict.get("reason", "") if not state.sufficient else ""
@@ -207,14 +270,15 @@ class AgenticRAG:
     def _rewrite(self, state):
         self._check()
         self.progress("证据不足，正在改写查询…")
-        query = self.models.rewrite(state.question, state.hits, state.gap)
+        query = self.models.rewrite(state.resolved or state.question, state.hits, state.gap)
         state.rewrites.append(query)
         state.note("rewrite", f"改写为：{query}")
 
     def _answer(self, state):
         self._check()
         self.progress("正在根据原文生成回答…")
-        state.answer = self.models.answer(state.question, state.hits)
+        state.answer = self.models.answer(state.resolved or state.question, state.hits,
+                                           memories=state.memories, analysis=self.analysis)
         state.claims = self.models.last_claims
         state.note("answer", f"生成 {len(state.claims)} 条结论")
 
@@ -232,7 +296,7 @@ class AgenticRAG:
     def _repair(self, state):
         self._check()
         self.progress("引文校验未通过，正在修正…")
-        fixed = self.models.repair(state.question, state.hits, state.error)
+        fixed = self.models.repair(state.resolved or state.question, state.hits, state.error)
         if fixed:
             state.answer = fixed
             state.claims = self.models.last_claims
